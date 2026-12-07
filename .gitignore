@@ -5,3 +5,4 @@ dist/
 *.db.bak*
 *.bak-*
 .env
+packages/server/evaluation/synthetic/runs/

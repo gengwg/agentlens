@@ -4,9 +4,9 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { app, buildMcp, db, ensureSnapshot, prepareInvestigation, seedSession, upsertEvent } from "./fixtures.ts";
 
-async function connect() {
+async function connect(options: { requireSnapshot?: boolean } = {}) {
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
-  await buildMcp().connect(serverSide);
+  await buildMcp(options).connect(serverSide);
   const client = new Client({ name: "test", version: "0" });
   await client.connect(clientSide);
   return client;
@@ -123,6 +123,19 @@ test("trace and export tools read a pinned snapshot after an event changes", asy
   for (const name of ["get_session_trace", "export_trace_json"]) {
     const rejected = await client.callTool({ name, arguments: { session_id: "s-pinned", snapshot_id: "" } }).catch(() => ({ isError: true }));
     assert.ok(rejected.isError, `${name} must reject an empty snapshot id instead of reading live evidence`);
+  }
+});
+
+test("evaluation MCP can require a pinned snapshot for trace reads", async () => {
+  seedSession("s-require-pin", { events: [{ id: "e-require-pin", type: "model.message", raw: { content: "synthetic evidence" } }] });
+  const snapshot = ensureSnapshot("s-require-pin");
+  const client = await connect({ requireSnapshot: true });
+  for (const name of ["get_session_trace", "export_trace_json"]) {
+    const rejected = await client.callTool({ name, arguments: { session_id: "s-require-pin" } });
+    assert.ok(rejected.isError, `${name} must reject an unpinned read`);
+    assert.match((rejected as any).content[0].text, /snapshot_id/);
+    const accepted = await client.callTool({ name, arguments: { session_id: "s-require-pin", snapshot_id: snapshot.id } });
+    assert.ok(!accepted.isError, `${name} must accept the pinned read`);
   }
 });
 

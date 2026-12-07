@@ -1,0 +1,132 @@
+import { FAILURE_CODES } from "../failure-codes.js";
+import { ABLATED_ARMS, type AblationArm } from "./ablations.js";
+import { syntheticRunIdentity } from "./identity.js";
+import type { EvaluationManifest } from "./score.js";
+
+export type PlannedRun = {
+  run_id: string;
+  scenario_id: string;
+  arm: AblationArm;
+  repeat: 0 | 1;
+  trace_sha256: string;
+  baseline_run_id: string | null;
+  snapshot_id: string;
+  investigation_id: string;
+};
+
+export function planRuns(manifest: EvaluationManifest, split: "discovery" | "confirmation" | "all"): PlannedRun[] {
+  const scenarios = manifest.scenarios.filter((scenario) => split === "all" || scenario.split === split);
+  const plan = (scenario: EvaluationManifest["scenarios"][number], arm: AblationArm, repeat: 0 | 1): PlannedRun => {
+    const trace_sha256 = scenario.traces[arm].sha256;
+    return {
+      ...syntheticRunIdentity(manifest.corpus_id, scenario.id, arm, repeat, trace_sha256),
+      scenario_id: scenario.id,
+      arm,
+      repeat,
+      trace_sha256,
+      baseline_run_id: arm === "full" && repeat === 0 ? null : `${scenario.id}/full/0`,
+    };
+  };
+  // Estimate model nondeterminism before exposing the investigator to ablations.
+  return [
+    ...scenarios.map((scenario) => plan(scenario, "full", 0)),
+    ...scenarios.map((scenario) => plan(scenario, "full", 1)),
+    ...scenarios.flatMap((scenario) => ABLATED_ARMS.map((arm) => plan(scenario, arm, 0))),
+  ];
+}
+
+export function evaluationMcpConfig(name: string) {
+  return {
+    name,
+    preload: true,
+    enableTools: ["get_session_trace", "export_trace_json", "publish_incident_report"],
+    requireApprovalForTools: ["publish_incident_report"],
+  };
+}
+
+export function evaluationPrompt(manifest: EvaluationManifest, basePrompt: string): string {
+  return `${basePrompt}
+
+This is a report-only synthetic evaluation. Use only the supplied pinned snapshot; do not modify any trace, request approval, or attempt remediation. The publish_incident_report call must remain pending.
+In the report body, include exactly one line "Root cause: <id>" and one line "Confidence: high|medium|low". Choose the root-cause id from: ${manifest.root_causes.join(", ")}.
+Use the existing failure-code vocabulary: ${Object.keys(FAILURE_CODES).join(", ")}. For a healthy trace with no failure, use code "other" and root cause "no-failure". Do not treat confidence or a valid quote as proof of correctness.`;
+}
+
+type ToolCall = {
+  id?: string;
+  function?: { name?: string; arguments?: unknown };
+  toolInfo?: { name?: string };
+};
+
+const shortName = (name: string) => name.split("__").at(-1);
+const isRecord = (value: unknown): value is Record<string, any> => value !== null && typeof value === "object" && !Array.isArray(value);
+
+function argumentsOf(call: ToolCall): Record<string, unknown> {
+  const args = call.function?.arguments;
+  if (isRecord(args)) return args;
+  if (typeof args !== "string") throw new Error("tool arguments are missing");
+  const parsed = JSON.parse(args) as unknown;
+  if (!isRecord(parsed)) throw new Error("tool arguments are not an object");
+  return parsed;
+}
+
+export function inspectInvestigatorEvents(
+  events: unknown[],
+  expected: { session_id: string; snapshot_id: string; investigation_id: string },
+): { report: unknown } | { error: string } {
+  const reports: { id: string; arguments: Record<string, unknown> }[] = [];
+  const readCalls = new Map<string, string>();
+  const successfulReads = new Set<string>();
+  let done: Record<string, any> | undefined;
+  try {
+    for (const event of events) {
+      if (!isRecord(event)) return { error: "malformed investigator event" };
+      if (event.type === "turn.done") done = event;
+      if (event.type === "tool.response" && readCalls.has(event.toolCallId)) {
+        const name = readCalls.get(event.toolCallId)!;
+        const failed = event.error === true || typeof event.content !== "string" || !event.content || /^\s*\{"error"/.test(event.content);
+        if (failed) return { error: `${name} returned a failed or empty response` };
+        successfulReads.add(event.toolCallId);
+        continue;
+      }
+      if (event.type !== "model.message") continue;
+      const calls = Array.isArray(event.toolCalls) ? event.toolCalls as ToolCall[] : [];
+      for (const call of calls) {
+        const name = call.function?.name ?? call.toolInfo?.name;
+        if (!name) continue;
+        const short = shortName(name);
+        if (["list_problem_sessions", "get_fleet_metrics", "list_tool_retries"].includes(short ?? "")) {
+          return { error: `${short} is not an allowed evidence source for a targeted synthetic run` };
+        }
+        if (short === "get_session_trace" || short === "export_trace_json") {
+          if (!call.id) return { error: `${short} call has no id` };
+          const args = argumentsOf(call);
+          if (args.session_id !== expected.session_id || args.snapshot_id !== expected.snapshot_id) {
+            return { error: `${short} did not use the exact pinned session and snapshot` };
+          }
+          readCalls.set(call.id, short);
+        }
+        if (short === "publish_incident_report") {
+          if (!call.id) return { error: "report call has no id" };
+          reports.push({ id: call.id, arguments: argumentsOf(call) });
+        }
+      }
+    }
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
+  if (reports.length !== 1) return { error: `expected one report call, received ${reports.length}` };
+  if (readCalls.size === 0) return { error: "report has no pinned trace read" };
+  if (successfulReads.size !== readCalls.size) return { error: "a pinned trace read did not return a successful response" };
+  if (!done) return { error: "investigator turn did not finish at the approval gate" };
+  if (done.state?.status !== "done") return { error: "investigator turn is not in the done approval state" };
+  const required = Array.isArray(done.state.requiredActions) ? done.state.requiredActions : [];
+  const pending = required
+    .filter((action: Record<string, any>) => action.type === "tool.approval_required")
+    .flatMap((action: Record<string, any>) => Array.isArray(action.toolCalls) ? action.toolCalls : []);
+  if (!pending.some((call: Record<string, any>) => call.id === reports[0].id)) {
+    return { error: "report call was not pending under tool.approval_required; refusing to treat it as report-only" };
+  }
+  if (reports[0].arguments.investigation_id !== expected.investigation_id) return { error: "report investigation_id does not match" };
+  return { report: reports[0].arguments };
+}

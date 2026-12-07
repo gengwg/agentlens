@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "corpus_id": "synthetic-failure-v1",
+  "scenario_count": 8,
+  "discovery_scenarios": 4,
+  "confirmation_scenarios": 4,
+  "runs_per_scenario": 5,
+  "total_runs": 40,
+  "schedule": [
+    "full repeat 0 for every selected scenario",
+    "full repeat 1 for every selected scenario",
+    "tool-output-removed, timing-removed and decisive-evidence-removed for every selected scenario"
+  ],
+  "baseline": "Every non-baseline run names its own scenario's full/0 run and must have the same frozen full-trace SHA-256.",
+  "split_policy": "Development uses discovery only. Confirmation requires --split confirmation or --split all; related families never cross splits. Only the selected split is materialized in SQLite.",
+  "evidence_access": "Only get_session_trace, export_trace_json and publish_incident_report are enabled. Trace reads require the exact pinned snapshot; fleet tools are disabled and every pinned read must return a correlated successful response.",
+  "report_only": "Capture publish_incident_report arguments at the existing approval gate. Never approve the call, publish a report, modify a live trace or remediate.",
+  "correctness": "Exact expected code set and exact generator-known root-cause id. Confidence, quote provenance and trace resolution are separate metrics."
+}
