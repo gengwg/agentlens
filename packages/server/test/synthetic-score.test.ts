@@ -81,6 +81,8 @@ test("exact correctness is independent of quote validity", () => {
   const result = scoreEvaluation(manifest, traces, [validQuoteWrongCode]);
   assert.equal(result.coverage.missing, 4, "the required repeat and ablations are missing");
   assert.equal(result.coverage.valid, 1);
+  assert.equal(result.repeat.unscoreable, 1);
+  assert.equal(result.pairs["decisive-evidence-removed"].unscoreable, 1);
   assert.equal(result.arms.full.exact_code_correct, 0);
   assert.equal(result.arms.full.quote_valid, 1);
 });
@@ -134,6 +136,7 @@ test("full repeats and every ablation use the exact-content full baseline", () =
   assert.equal(result.repeat.paired, 1);
   assert.equal(result.repeat.code_disagreement, 1);
   assert.equal(result.repeat.root_cause_disagreement, 0);
+  assert.equal(result.repeat.unscoreable, 0);
   const withSplits = scoreEvaluationWithSplits(manifest, traces, predictions);
   assert.equal(withSplits.by_split.discovery.repeat.paired, 1);
   assert.equal(withSplits.by_split.discovery.coverage.planned, 5);

@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { resolve } from "node:path";
+import { mkdtempSync } from "node:fs";
+import { join, resolve } from "node:path";
 import "./fixtures.ts";
 import { generateSyntheticCorpus } from "../src/evaluation/corpus-store.ts";
-import { loadFrozenCorpus } from "../src/evaluation/fixture-files.ts";
+import { loadFrozenCorpus, writeFrozenCorpus, writeJsonFile } from "../src/evaluation/fixture-files.ts";
 import { canonicalJson, traceHash } from "../src/evaluation/hash.ts";
 import { ABLATION_ARMS } from "../src/evaluation/ablations.ts";
 import { FAILURE_CODES } from "../src/failure-codes.ts";
@@ -61,6 +62,20 @@ test("every decisive ablation changes content while preserving event identity an
     for (const target of scenario.decisive_targets) {
       if (target.kind !== "timing") assert.ok("expected" in target, `${scenario.id} target must verify its original content`);
     }
-    if (scenario.id === "retry-loop") assert.ok(decisive.retries.every((retry) => retry.sameArgs === null));
+    if (scenario.id === "retry-loop") {
+      assert.equal(full.retries.length, 2, "sessionTrace derives both retries from the stored calls");
+      assert.equal(decisive.retries.length, 2);
+      assert.ok(decisive.retries.every((retry) => retry.sameArgs === null));
+    }
   }
+});
+
+test("frozen loader rejects unexpected ablation arm keys", () => {
+  const generated = generateSyntheticCorpus();
+  const directory = mkdtempSync(join("/tmp/opencode", "agentlens-extra-arm-"));
+  writeFrozenCorpus(directory, generated);
+  const manifest = structuredClone(generated.manifest);
+  (manifest.scenarios[0].traces as any).unexpected = manifest.scenarios[0].traces.full;
+  writeJsonFile(join(directory, "manifest.json"), manifest);
+  assert.throws(() => loadFrozenCorpus(directory), /Unexpected ablation arms/);
 });

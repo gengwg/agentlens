@@ -8,7 +8,7 @@ import { fleetRetries } from "./retries.js";
 import { fleetSnapshots, investigationById, readSnapshot } from "./investigations.js";
 import { maskText } from "./redact-secrets.js";
 import { FAILURE_CODES } from "./failure-codes.js";
-import { evidenceTexts, normalizeEvidenceQuote } from "./trace-evidence.js";
+import { evidenceTexts, MIN_EVIDENCE_QUOTE_LENGTH, normalizeEvidenceQuote } from "./trace-evidence.js";
 
 export { FAILURE_CODES } from "./failure-codes.js";
 
@@ -32,8 +32,10 @@ function traceTexts(sessionId: string, snapshotId?: string): string[] | undefine
   return rows.map((r) => normalizeEvidenceQuote(r.raw));
 }
 
+export type McpOptions = { requireSnapshot?: boolean; reportOnly?: boolean };
+
 // MCP tools the investigator agent uses to inspect the fleet.
-export function buildMcp(options: { requireSnapshot?: boolean } = {}) {
+export function buildMcp(options: McpOptions = {}) {
   const mcp = new McpServer({ name: "agentlens", version: "0.1.0" });
 
   mcp.registerTool(
@@ -160,13 +162,16 @@ export function buildMcp(options: { requireSnapshot?: boolean } = {}) {
         body: z.string(),
         codes: z.array(z.object({ session_id: z.string(), code: codeEnum })).min(1),
         evidence: z
-          .array(z.object({ session_id: z.string(), quote: z.string().min(8).max(240), snapshot_id: z.string().min(1).optional() }))
+          .array(z.object({ session_id: z.string(), quote: z.string().min(MIN_EVIDENCE_QUOTE_LENGTH).max(240), snapshot_id: z.string().min(1).optional() }))
           .min(1),
         investigation_id: z.string().min(1).optional(),
       },
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
     async ({ title, body, codes, evidence, investigation_id }) => {
+      if (options.reportOnly) {
+        return { isError: true, content: [{ type: "text", text: "Report publication is disabled during synthetic evaluation." }] };
+      }
       title = maskText(title);
       body = maskText(body);
       // Codes are counted per agent through their session, so a made-up id
@@ -190,7 +195,7 @@ export function buildMcp(options: { requireSnapshot?: boolean } = {}) {
         if (!traces.has(key)) traces.set(key, traceTexts(q.session_id, q.snapshot_id));
         const needle = normalizeEvidenceQuote(q.quote);
         // Escapes and whitespace normalize away, and every text includes "".
-        return needle.length < 8 || !traces.get(key)?.some((s) => s.includes(needle));
+        return needle.length < MIN_EVIDENCE_QUOTE_LENGTH || !traces.get(key)?.some((s) => s.includes(needle));
       });
       if (uncited.length || notFound.length) {
         const problems = [
@@ -223,7 +228,7 @@ export function buildMcp(options: { requireSnapshot?: boolean } = {}) {
   return mcp;
 }
 
-export function startMcpServer(port = 8791, options: { requireSnapshot?: boolean } = {}) {
+export function startMcpServer(port = 8791, options: McpOptions = {}) {
   const maxBodyBytes = 1_000_000;
   const server = createServer(async (req, res) => {
     if (req.method !== "POST" && req.method !== "GET" && req.method !== "DELETE") {

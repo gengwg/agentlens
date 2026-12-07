@@ -22,7 +22,7 @@ export type SyntheticTrace = {
 export type TraceTarget =
   | { kind: "event-raw"; id: string; path: string[]; value?: unknown; expected?: unknown }
   | { kind: "turn"; id: string; path: string[]; value?: unknown; expected?: unknown }
-  | { kind: "retries"; path: string[]; value?: unknown; expected?: unknown }
+  | { kind: "retries"; id: string; path: string[]; value?: unknown; expected?: unknown }
   | { kind: "timing" };
 
 const TOOL_OUTPUT_PLACEHOLDER = "[REDACTED:tool-output]";
@@ -96,9 +96,10 @@ export function applyAblation(trace: SyntheticTrace, arm: AblationArm, targets: 
       continue;
     }
     if (target.kind === "retries") {
-      if (!out.retries.length) throw new Error("Missing decisive-evidence retries");
-      for (const retry of out.retries) {
-        setPath(retry, target.path, target.value !== undefined ? target.value : "[REDACTED:decisive-evidence:retries]", "retries",
+      const selected = out.retries.filter((retry) => retry.failedCallId === target.id);
+      if (!selected.length) throw new Error(`Missing decisive-evidence retry id ${target.id}`);
+      for (const retry of selected) {
+        setPath(retry, target.path, target.value !== undefined ? target.value : "[REDACTED:decisive-evidence:retries]", target.id,
           "expected" in target ? { value: target.expected } : undefined);
       }
       continue;

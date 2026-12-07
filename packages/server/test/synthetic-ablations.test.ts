@@ -80,9 +80,12 @@ test("decisive ablation supports explicit structural placeholders and timing tar
   assert.equal(ablated.turns[0].pending_actions, 0);
   assert.equal(ablated.events[0].created_at, null);
 
-  const retries = applyAblation(trace(), "decisive-evidence-removed", [{ kind: "retries", path: ["sameArgs"], value: null }]);
+  const withRetries = trace();
+  withRetries.retries.push({ failedCallId: "c3", retryCallId: "c4", gapSeconds: 20, sameArgs: true });
+  const retries = applyAblation(withRetries, "decisive-evidence-removed", [{ kind: "retries", id: "c1", path: ["sameArgs"], value: null }]);
   assert.equal(retries.retries[0].sameArgs, null);
   assert.equal(retries.retries[0].gapSeconds, 12);
+  assert.equal(retries.retries[1].sameArgs, true, "an unrelated retry stays intact");
 });
 
 test("ablations fail closed on missing ids, paths and unsafe path segments", () => {

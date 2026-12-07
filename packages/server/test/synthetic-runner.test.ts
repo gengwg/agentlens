@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { loadFrozenCorpus } from "../src/evaluation/fixture-files.ts";
-import { assertEvaluationDatabasePath, evaluationMcpConfig, evaluationPrompt, inspectInvestigatorEvents, planRuns, usageCost } from "../src/evaluation/runner-core.ts";
+import {
+  assertCompleteTurnUsage, assertEvaluationDatabasePath, COST_EPSILON, evaluationMcpConfig, evaluationPrompt, inspectInvestigatorEvents,
+  planRuns, SYNTHETIC_RUN_TOKEN_ALLOWANCE, usageCost,
+} from "../src/evaluation/runner-core.ts";
 
 const { manifest } = loadFrozenCorpus("evaluation/synthetic");
 const run = planRuns(manifest, "discovery")[0];
@@ -112,6 +115,18 @@ test("token usage pricing includes cache and rejects invalid values", () => {
     { input: -1, output: 0, cache_read: 0, cache_write: 0 },
     { input: 2, output: 4, cache_read: 0.5, cache_write: 2 },
   ), /non-negative/);
+  assert.throws(() => usageCost({} as any, { input: 2, output: 4, cache_read: 0.5, cache_write: 2 }), /Missing/);
+
+  assert.doesNotThrow(() => assertCompleteTurnUsage(true, true));
+  assert.throws(() => assertCompleteTurnUsage(false, true), /turn\.done/);
+  assert.throws(() => assertCompleteTurnUsage(true, false), /no token usage/);
+
+  const price = { input: 0.75, output: 4.5, cache_read: 0.075, cache_write: 0 };
+  const allowance = usageCost(SYNTHETIC_RUN_TOKEN_ALLOWANCE, price);
+  assert.ok(Math.abs(allowance - 0.12) < COST_EPSILON);
+  let total = 0;
+  for (let i = 0; i < 20; i++) total += allowance;
+  assert.ok(Math.abs(total - 2.4) < COST_EPSILON, "decimal equality must not exceed the approved ceiling");
 });
 
 test("evaluation database path rejects normal names and configured DB collisions", () => {

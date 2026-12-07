@@ -2,7 +2,10 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { loadFrozenCorpus, readJsonFile, writeJsonFile } from "./fixture-files.js";
 import { canonicalJson, contentHash, traceHash } from "./hash.js";
-import { assertEvaluationDatabasePath, evaluationMcpConfig, evaluationPrompt, inspectInvestigatorEvents, planRuns, usageCost } from "./runner-core.js";
+import {
+  assertCompleteTurnUsage, assertEvaluationDatabasePath, COST_EPSILON, evaluationMcpConfig, evaluationPrompt, inspectInvestigatorEvents,
+  planRuns, SYNTHETIC_RUN_TOKEN_ALLOWANCE, usageCost,
+} from "./runner-core.js";
 import { scoreEvaluationWithSplits, type PredictionRecord } from "./score.js";
 
 function option(name: string): string | undefined {
@@ -91,7 +94,7 @@ async function main() {
   if (initialReports !== 0) throw new Error("Synthetic evaluation database must start with no reports");
 
   const port = Number(process.env.AGENTLENS_EVAL_MCP_PORT ?? 8891);
-  const mcp = startMcpServer(port, { requireSnapshot: true });
+  const mcp = startMcpServer(port, { requireSnapshot: true, reportOnly: true });
   const trueforgeUrl = process.env.TRUEFORGE_URL ?? "http://localhost:8790";
   const mcpName = "agentlens-synthetic-eval";
   const mcpUrl = `http://localhost:${port}/mcp`;
@@ -127,6 +130,7 @@ async function main() {
     const configuredModel = models.data?.find((model: any) => model.name === originalSpec.model.name);
     const price = priceFor(originalSpec.model.name) ?? priceFor(configuredModel?.model_id);
     if (!price) throw new Error(`No current token price found for ${originalSpec.model.name}; refusing unbudgeted model calls`);
+    const perRunAllowance = usageCost(SYNTHETIC_RUN_TOKEN_ALLOWANCE, price);
     const spec = {
       ...originalSpec,
       mcpServers: [evaluationMcpConfig(mcpName)],
@@ -144,6 +148,8 @@ async function main() {
       report_only: true,
       estimated_cost_usd: estimate,
       approved_cost_ceiling_usd: estimate,
+      per_run_token_allowance: SYNTHETIC_RUN_TOKEN_ALLOWANCE,
+      per_run_allowance_usd: perRunAllowance,
       price_per_million_usd: price,
     };
     if (existsSync(configPath) && canonicalJson(readJsonFile(configPath)) !== canonicalJson(config)) {
@@ -156,38 +162,64 @@ async function main() {
 
     let derivedCost = 0;
     let pricedRuns = 0;
+    const existingRuns = new Set<string>();
+    const writeCost = () => writeJsonFile(join(output, "cost.json"), {
+      method: "derived from recorded token usage and the configured per-million-token price",
+      approved_cost_ceiling_usd: estimate,
+      per_run_allowance_usd: perRunAllowance,
+      derived_cost_usd: derivedCost,
+      price_per_million_usd: price,
+      priced_runs: pricedRuns,
+    });
+    // Account for every saved run before any new model call, including gaps.
+    for (const run of planned) {
+      const path = predictionPath(output, run.run_id);
+      if (!existsSync(path)) continue;
+      const existing = readJsonFile(path) as PredictionRecord;
+      if (existing.run_id !== run.run_id || existing.trace_sha256 !== run.trace_sha256) {
+        throw new Error(`Existing prediction identity or hash changed: ${run.run_id}`);
+      }
+      if (!existing.usage || existing.usage_complete !== true) {
+        throw new Error(`Existing prediction has incomplete token usage: ${run.run_id}`);
+      }
+      const existingCost = usageCost(existing.usage, price);
+      if (existingCost > perRunAllowance + COST_EPSILON) throw new Error(`Existing prediction exceeds the per-run allowance: ${run.run_id}`);
+      derivedCost += existingCost;
+      pricedRuns++;
+      existingRuns.add(run.run_id);
+    }
+    if (derivedCost > estimate + COST_EPSILON) throw new Error(`Existing predictions exceed the approved cost ceiling at $${derivedCost.toFixed(4)}`);
+    writeCost();
     const recordCost = (usage: PredictionRecord["usage"]) => {
       if (!usage) throw new Error("Prediction is missing token usage; cannot enforce the approved cost ceiling");
-      derivedCost += usageCost(usage, price);
+      const runCost = usageCost(usage, price);
+      derivedCost += runCost;
       pricedRuns++;
-      writeJsonFile(join(output, "cost.json"), {
-        method: "derived from recorded token usage and the configured per-million-token price",
-        approved_cost_ceiling_usd: estimate,
-        derived_cost_usd: derivedCost,
-        price_per_million_usd: price,
-        priced_runs: pricedRuns,
-      });
+      writeCost();
+      if (runCost > perRunAllowance + COST_EPSILON) throw new Error(`Per-run allowance exceeded at $${runCost.toFixed(4)}`);
     };
 
     for (const run of planned) {
-      const path = predictionPath(output, run.run_id);
-      if (existsSync(path)) {
-        const existingPrediction = readJsonFile(path) as PredictionRecord;
-        if (existingPrediction.run_id !== run.run_id || existingPrediction.trace_sha256 !== run.trace_sha256) {
-          throw new Error(`Existing prediction identity or hash changed: ${run.run_id}`);
-        }
-        recordCost(existingPrediction.usage);
-        if (derivedCost > estimate) throw new Error(`Existing predictions exceed the approved cost ceiling at $${derivedCost.toFixed(4)}`);
+      if (existingRuns.has(run.run_id)) {
         console.log(`skip ${run.run_id}`);
         continue;
       }
-      if (derivedCost >= estimate) throw new Error(`Approved cost ceiling reached at $${derivedCost.toFixed(4)}; stopping before ${run.run_id}`);
+      if (derivedCost + perRunAllowance > estimate + COST_EPSILON) {
+        throw new Error(`Approved budget lacks the $${perRunAllowance.toFixed(4)} allowance for ${run.run_id}; no model call will start`);
+      }
+      const path = predictionPath(output, run.run_id);
       const scenario = manifest.scenarios.find((candidate) => candidate.id === run.scenario_id)!;
       const base: PredictionRecord = {
         ...run,
         status: "execution-failure",
+        usage_complete: false,
       };
       const usage = { input: 0, output: 0, cache_read: 0, cache_write: 0 };
+      let hasUsage = false;
+      let sawTurnDone = false;
+      // A crash after turn acceptance must leave an incomplete, resume-blocking record.
+      base.usage = usage;
+      writeJsonFile(path, base);
       try {
         const { data: session } = await client.sessions.create({ agent: { spec } });
         const prompt = evaluationPrompt(
@@ -195,24 +227,57 @@ async function main() {
           sessionInvestigationPrompt(run.investigation_id, scenario.session_id, run.snapshot_id),
         );
         const timeout = Number(process.env.AGENTLENS_EVAL_TIMEOUT_SECONDS ?? 600);
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(new Error("investigator turn timed out")), timeout * 1000);
+        const checkAllowance = () => {
+          if (usageCost(usage, price) > perRunAllowance + COST_EPSILON) {
+            controller.abort(new Error("per-run token allowance exceeded"));
+            throw new Error("Per-run token allowance exceeded; aborting the investigator stream");
+          }
+        };
         const stream = await client.sessions.createTurnStream(session.id, {
           input: [{ type: "user.message", content: prompt }],
         }, {
           timeoutInSeconds: timeout,
-          abortSignal: AbortSignal.timeout(timeout * 1000),
+          abortSignal: controller.signal,
           stream: { reconnectionEnabled: false },
         });
         const events: unknown[] = [];
-        for await (const event of stream) {
-          events.push(event);
-          const message = event as any;
-          if (message.type === "model.message" && message.usage) {
-            usage.input += Number(message.usage.inputTokens ?? 0);
-            usage.output += Number(message.usage.outputTokens ?? 0);
-            usage.cache_read += Number(message.usage.cacheReadTokens ?? 0);
-            usage.cache_write += Number(message.usage.cacheWriteTokens ?? 0);
+        try {
+          for await (const event of stream) {
+            events.push(event);
+            const message = event as any;
+            if (message.type === "model.message") {
+              if (!message.usage || message.usage.inputTokens === undefined || message.usage.outputTokens === undefined) {
+                throw new Error("Model message is missing input/output token usage");
+              }
+              usage.input += Number(message.usage.inputTokens);
+              usage.output += Number(message.usage.outputTokens);
+              usage.cache_read += Number(message.usage.cacheReadTokens ?? 0);
+              usage.cache_write += Number(message.usage.cacheWriteTokens ?? 0);
+              hasUsage = true;
+              checkAllowance();
+            }
+            if (message.type === "turn.done") sawTurnDone = true;
+            if (message.type === "turn.done" && message.state?.metrics) {
+              const metrics = message.state.metrics;
+              if (metrics.totalInputTokens === undefined || metrics.totalOutputTokens === undefined) {
+                throw new Error("Turn metrics are missing input/output token totals");
+              }
+              // TrueForge's turn totals are authoritative and include any deltas.
+              usage.input = Number(metrics.totalInputTokens);
+              usage.output = Number(metrics.totalOutputTokens);
+              usage.cache_read = Number(metrics.totalCacheReadTokens ?? 0);
+              usage.cache_write = Number(metrics.totalCacheWriteTokens ?? 0);
+              hasUsage = true;
+              checkAllowance();
+            }
           }
+        } finally {
+          clearTimeout(timer);
         }
+        assertCompleteTurnUsage(sawTurnDone, hasUsage);
+        base.usage_complete = true;
         const captured = inspectInvestigatorEvents(events, {
           session_id: scenario.session_id,
           snapshot_id: run.snapshot_id,
@@ -230,8 +295,9 @@ async function main() {
       base.usage = usage;
       writeJsonFile(path, base);
       recordCost(usage);
+      if (base.usage_complete !== true) throw new Error(`Incomplete token usage for ${run.run_id}; no further model runs will start`);
       console.log(`${base.status === "ok" ? "captured" : "failed"} ${run.run_id}; derived cost $${derivedCost.toFixed(4)}`);
-      if (derivedCost > estimate) throw new Error(`Approved cost ceiling exceeded at $${derivedCost.toFixed(4)}; no further model runs will start`);
+      if (derivedCost > estimate + COST_EPSILON) throw new Error(`Approved cost ceiling exceeded at $${derivedCost.toFixed(4)}; no further model runs will start`);
     }
 
     const predictions = readdirSync(join(output, "predictions"))

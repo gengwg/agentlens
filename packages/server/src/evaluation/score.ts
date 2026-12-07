@@ -1,5 +1,5 @@
 import { FAILURE_CODES, type FailureCode } from "../failure-codes.js";
-import { evidenceTexts, quoteInTexts } from "../trace-evidence.js";
+import { evidenceTexts, MIN_EVIDENCE_QUOTE_LENGTH, quoteInTexts } from "../trace-evidence.js";
 import { ABLATED_ARMS, ABLATION_ARMS, type AblationArm, type AblatedArm, type SyntheticTrace, type TraceTarget } from "./ablations.js";
 import { contentHash, traceHash } from "./hash.js";
 import { syntheticRunIdentity } from "./identity.js";
@@ -38,6 +38,7 @@ export type PredictionRecord = {
   report?: unknown;
   error?: string;
   usage?: { input: number; output: number; cache_read: number; cache_write: number };
+  usage_complete?: boolean;
 };
 
 type Confidence = "high" | "medium" | "low";
@@ -58,6 +59,7 @@ type Scored = {
 
 const runId = (scenario: string, arm: AblationArm, repeat: 0 | 1) => `${scenario}/${arm}/${repeat}`;
 const sameSet = (a: string[], b: string[]) => a.length === b.length && a.every((value) => b.includes(value));
+// Parser boundary: property values remain untrusted and are narrowed below.
 const isRecord = (value: unknown): value is Record<string, any> => value !== null && typeof value === "object" && !Array.isArray(value);
 
 function invalid(reason: string): { error: string } {
@@ -100,7 +102,7 @@ function scoreReport(
     if (!isRecord(entry) || entry.session_id !== scenario.session_id || entry.snapshot_id !== prediction.snapshot_id) {
       return invalid("every evidence quote must name the evaluated session and pinned snapshot");
     }
-    if (typeof entry.quote !== "string" || entry.quote.length < 8 || entry.quote.length > 240) {
+    if (typeof entry.quote !== "string" || entry.quote.length < MIN_EVIDENCE_QUOTE_LENGTH || entry.quote.length > 240) {
       return invalid("evidence quotes must be strings of 8 to 240 characters");
     }
   }
@@ -135,6 +137,7 @@ function emptyArm() {
 function emptyPair() {
   return {
     paired: 0,
+    unscoreable: 0,
     baseline_exact_code_correct: 0,
     ablated_exact_code_correct: 0,
     baseline_exact_root_cause_correct: 0,
@@ -255,7 +258,7 @@ export function scoreEvaluation(manifest: EvaluationManifest, traces: TraceSet, 
   }
 
   const pairs = Object.fromEntries(ABLATED_ARMS.map((arm) => [arm, emptyPair()])) as Record<AblatedArm, ReturnType<typeof emptyPair>>;
-  const repeat = { paired: 0, code_disagreement: 0, root_cause_disagreement: 0, any_disagreement: 0 };
+  const repeat = { paired: 0, unscoreable: 0, code_disagreement: 0, root_cause_disagreement: 0, any_disagreement: 0 };
   for (const scenario of manifest.scenarios) {
     const baselineId = runId(scenario.id, "full", 0);
     const baseline = scored.get(baselineId);
@@ -267,11 +270,16 @@ export function scoreEvaluation(manifest: EvaluationManifest, traces: TraceSet, 
       if (codeDifferent) repeat.code_disagreement++;
       if (rootDifferent) repeat.root_cause_disagreement++;
       if (codeDifferent || rootDifferent) repeat.any_disagreement++;
+    } else {
+      repeat.unscoreable++;
     }
     for (const arm of ABLATED_ARMS) {
       const ablated = scored.get(runId(scenario.id, arm, 0));
-      if (!baseline || !ablated) continue;
       const pair = pairs[arm];
+      if (!baseline || !ablated) {
+        pair.unscoreable++;
+        continue;
+      }
       pair.paired++;
       if (baseline.exactCode) pair.baseline_exact_code_correct++;
       if (ablated.exactCode) pair.ablated_exact_code_correct++;

@@ -6,12 +6,23 @@ import type { EvaluationManifest } from "./score.js";
 
 export type EvaluationUsage = { input: number; output: number; cache_read: number; cache_write: number };
 export type EvaluationPrice = { input: number; output: number; cache_read: number; cache_write: number };
+export const SYNTHETIC_RUN_TOKEN_ALLOWANCE: EvaluationUsage = { input: 100_000, output: 10_000, cache_read: 0, cache_write: 0 };
+export const COST_EPSILON = 1e-9;
 
 export function usageCost(usage: EvaluationUsage, price: EvaluationPrice): number {
-  const values = [...Object.values(usage), ...Object.values(price)];
+  const keys = ["input", "output", "cache_read", "cache_write"] as const;
+  for (const key of keys) {
+    if (!Object.hasOwn(usage, key) || !Object.hasOwn(price, key)) throw new Error(`Missing usage or price field: ${key}`);
+  }
+  const values = [...keys.map((key) => usage[key]), ...keys.map((key) => price[key])];
   if (values.some((value) => !Number.isFinite(value) || value < 0)) throw new Error("Usage and prices must be finite and non-negative");
   return (usage.input * price.input + usage.output * price.output
     + usage.cache_read * price.cache_read + usage.cache_write * price.cache_write) / 1_000_000;
+}
+
+export function assertCompleteTurnUsage(sawTurnDone: boolean, hasUsage: boolean) {
+  if (!sawTurnDone) throw new Error("Investigator stream ended without turn.done");
+  if (!hasUsage) throw new Error("Investigator turn returned no token usage");
 }
 
 export function assertEvaluationDatabasePath(dbPath: string, configuredDb?: string) {

@@ -4,7 +4,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { app, buildMcp, db, ensureSnapshot, prepareInvestigation, seedSession, upsertEvent } from "./fixtures.ts";
 
-async function connect(options: { requireSnapshot?: boolean } = {}) {
+async function connect(options: { requireSnapshot?: boolean; reportOnly?: boolean } = {}) {
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
   await buildMcp(options).connect(serverSide);
   const client = new Client({ name: "test", version: "0" });
@@ -137,6 +137,16 @@ test("evaluation MCP can require a pinned snapshot for trace reads", async () =>
     const accepted = await client.callTool({ name, arguments: { session_id: "s-require-pin", snapshot_id: snapshot.id } });
     assert.ok(!accepted.isError, `${name} must accept the pinned read`);
   }
+});
+
+test("report-only MCP rejects publication before any database write", async () => {
+  seedQuoted("s-report-only");
+  const client = await connect({ reportOnly: true });
+  const before = reportCount();
+  const res = await publish(client, [{ session_id: "s-report-only", code: "tool-error" }]);
+  assert.ok(res.isError);
+  assert.match((res as any).content[0].text, /disabled/);
+  assert.equal(reportCount(), before);
 });
 
 test("publish_incident_report rejects bad codes and unknown sessions without writing", async () => {

@@ -185,7 +185,11 @@ export const SYNTHETIC_SCENARIOS: SyntheticScenario[] = [
     })),
     decisive: [
       ...[1, 3, 5].map((n) => eventTarget("retry-loop", n, ["toolCalls", "0", "function", "arguments"], undefined, '{"week":"2026-W01"}')),
-      { kind: "retries", path: ["sameArgs"], value: null, expected: true },
+      ...["c1", "c3"].map((call) => ({
+        kind: "retries" as const,
+        id: `${syntheticSessionId("retry-loop")}:t1:${call}`,
+        path: ["sameArgs"], value: null, expected: true,
+      })),
     ],
   }),
   scenario({

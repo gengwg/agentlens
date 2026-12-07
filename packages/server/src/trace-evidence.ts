@@ -1,3 +1,6 @@
+// Very short quotes match unrelated text too easily to support a finding.
+export const MIN_EVIDENCE_QUOTE_LENGTH = 8;
+
 // Quotes are copied out of JSON tool output, so compare modulo JSON escaping
 // (an escaped newline counts as a space) and runs of whitespace.
 export const normalizeEvidenceQuote = (s: string) => s.replace(/\\+[nrt]/g, " ").replace(/\\/g, "").replace(/\s+/g, " ").trim();
@@ -10,7 +13,7 @@ export function evidenceTexts(events: { raw: unknown }[]): string[] {
 
 export function quoteInTexts(texts: string[], quote: string): boolean {
   const needle = normalizeEvidenceQuote(quote);
-  return needle.length >= 8 && texts.some((text) => text.includes(needle));
+  return needle.length >= MIN_EVIDENCE_QUOTE_LENGTH && texts.some((text) => text.includes(needle));
 }
 
 export function quoteInTrace(events: { raw: unknown }[], quote: string): boolean {

@@ -22,7 +22,7 @@ AGENTLENS_EVAL_APPROVED=1 AGENTLENS_EVAL_COST_USD=<approved-ceiling-usd> \
   --live --split all --output evaluation/synthetic/runs/all
 ```
 
-The runner uses `synthetic.db` inside the output directory, refuses collisions or pre-existing non-evaluation data, and materializes only the selected split. It starts a separate MCP listener (default port 8891) with fleet tools disabled and pinned snapshots required. It reuses the registered investigator model/runtime settings and captures the pending report call without approving it. Existing prediction files are validated and skipped. A current token price is required; derived cost includes resumed runs and stops further model calls at the approved ceiling. Use a new output directory for a different model or configuration.
+The runner uses `synthetic.db` inside the output directory, refuses collisions or pre-existing non-evaluation data, and materializes only the selected split. It starts a separate MCP listener (default port 8891) with fleet tools disabled and pinned snapshots required. It reuses the registered investigator model/runtime settings and captures the pending report call without approving it; the evaluation MCP server also rejects publication before storage. Existing prediction files are validated and skipped. A current token price is required; derived cost includes resumed runs and stops further model calls at the approved ceiling. Use a new output directory for a different model or configuration.
 
 Rescore without model calls:
 

@@ -30,6 +30,10 @@ export function loadFrozenCorpus(directory: string): FrozenCorpus {
   for (const scenario of manifest.scenarios) {
     if (!scenario.id || !scenario.session_id || ids.has(scenario.id)) throw new Error(`Missing or duplicate scenario id: ${scenario.id}`);
     ids.add(scenario.id);
+    const actualArms = Object.keys(scenario.traces ?? {}).sort();
+    if (canonicalJson(actualArms) !== canonicalJson([...ABLATION_ARMS].sort())) {
+      throw new Error(`Unexpected ablation arms for ${scenario.id}`);
+    }
     traces[scenario.id] = {} as Record<AblationArm, SyntheticTrace>;
     for (const arm of ABLATION_ARMS) {
       const entry = scenario.traces?.[arm];
