@@ -1,7 +1,25 @@
+import { basename, resolve } from "node:path";
 import { FAILURE_CODES } from "../failure-codes.js";
 import { ABLATED_ARMS, type AblationArm } from "./ablations.js";
 import { syntheticRunIdentity } from "./identity.js";
 import type { EvaluationManifest } from "./score.js";
+
+export type EvaluationUsage = { input: number; output: number; cache_read: number; cache_write: number };
+export type EvaluationPrice = { input: number; output: number; cache_read: number; cache_write: number };
+
+export function usageCost(usage: EvaluationUsage, price: EvaluationPrice): number {
+  const values = [...Object.values(usage), ...Object.values(price)];
+  if (values.some((value) => !Number.isFinite(value) || value < 0)) throw new Error("Usage and prices must be finite and non-negative");
+  return (usage.input * price.input + usage.output * price.output
+    + usage.cache_read * price.cache_read + usage.cache_write * price.cache_write) / 1_000_000;
+}
+
+export function assertEvaluationDatabasePath(dbPath: string, configuredDb?: string) {
+  if (basename(dbPath) !== "synthetic.db") throw new Error("Evaluation database must be named synthetic.db");
+  if (configuredDb && resolve(configuredDb) === resolve(dbPath)) {
+    throw new Error("Evaluation database must differ from AGENTLENS_DB");
+  }
+}
 
 export type PlannedRun = {
   run_id: string;

@@ -58,6 +58,9 @@ test("every decisive ablation changes content while preserving event identity an
     assert.notEqual(traceHash(full), traceHash(decisive), scenario.id);
     assert.deepEqual(decisive.events.map((e) => [e.id, e.type]), full.events.map((e) => [e.id, e.type]), scenario.id);
     assert.equal(decisive.session.id, scenario.session_id);
+    for (const target of scenario.decisive_targets) {
+      if (target.kind !== "timing") assert.ok("expected" in target, `${scenario.id} target must verify its original content`);
+    }
     if (scenario.id === "retry-loop") assert.ok(decisive.retries.every((retry) => retry.sameArgs === null));
   }
 });

@@ -14,4 +14,5 @@ export function contentHash(value: unknown): string {
   return createHash("sha256").update(canonicalJson(value)).digest("hex");
 }
 
+// Trace-specific call sites use this name; manifests and protocols use contentHash.
 export const traceHash = contentHash;

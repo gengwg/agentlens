@@ -13,6 +13,10 @@ import { evidenceTexts, normalizeEvidenceQuote } from "./trace-evidence.js";
 export { FAILURE_CODES } from "./failure-codes.js";
 
 const codeEnum = z.enum(Object.keys(FAILURE_CODES) as [keyof typeof FAILURE_CODES]);
+const snapshotRequiredError = () => ({
+  isError: true,
+  content: [{ type: "text" as const, text: "A pinned snapshot_id is required for this evaluation." }],
+});
 
 // Each event of the session as normalized JSON text, from its pinned snapshot
 // when one is cited; undefined when the snapshot belongs to another session.
@@ -56,9 +60,7 @@ export function buildMcp(options: { requireSnapshot?: boolean } = {}) {
       annotations: { readOnlyHint: true },
     },
     async ({ session_id, snapshot_id }) => {
-      if (options.requireSnapshot && !snapshot_id) {
-        return { isError: true, content: [{ type: "text", text: "A pinned snapshot_id is required for this evaluation." }] };
-      }
+      if (options.requireSnapshot && !snapshot_id) return snapshotRequiredError();
       const pinned = snapshot_id ? readSnapshot(snapshot_id) : undefined;
       if (snapshot_id && (!pinned || pinned.session_id !== session_id)) {
         return { isError: true, content: [{ type: "text", text: "Snapshot not found for this session." }] };
@@ -125,9 +127,7 @@ export function buildMcp(options: { requireSnapshot?: boolean } = {}) {
       annotations: { readOnlyHint: true },
     },
     async ({ session_id, snapshot_id }) => {
-      if (options.requireSnapshot && !snapshot_id) {
-        return { isError: true, content: [{ type: "text", text: "A pinned snapshot_id is required for this evaluation." }] };
-      }
+      if (options.requireSnapshot && !snapshot_id) return snapshotRequiredError();
       const pinned = snapshot_id ? readSnapshot(snapshot_id) : undefined;
       if (snapshot_id && (!pinned || pinned.session_id !== session_id)) {
         return { isError: true, content: [{ type: "text", text: "Snapshot not found for this session." }] };

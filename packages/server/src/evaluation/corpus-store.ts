@@ -1,10 +1,21 @@
-import { sessionTrace, upsertSession, upsertTurn } from "../db.js";
+import { db, sessionTrace, upsertSession, upsertTurn } from "../db.js";
 import { FAILURE_CODES } from "../failure-codes.js";
 import { putEvent } from "../sources/emit.js";
 import { ABLATION_ARMS, applyAblation, type AblationArm, type SyntheticTrace } from "./ablations.js";
 import { contentHash, traceHash } from "./hash.js";
 import type { EvaluationManifest } from "./score.js";
 import { SYNTHETIC_CORPUS_ID, SYNTHETIC_ROOT_CAUSES, SYNTHETIC_SCENARIOS } from "./synthetic-corpus.js";
+
+export function assertOnlySyntheticSessions(sessionIds: string[]) {
+  const allowed = new Set(sessionIds);
+  const rows = db.prepare(`
+    SELECT DISTINCT session_id AS id FROM events
+    UNION SELECT DISTINCT session_id AS id FROM turns
+    UNION SELECT id FROM sessions
+  `).all() as { id: string }[];
+  const unknown = rows.map((row) => row.id).filter((id) => !allowed.has(id));
+  if (unknown.length) throw new Error(`Existing database contains non-evaluation sessions: ${unknown.length}`);
+}
 
 export type GeneratedCorpus = {
   manifest: EvaluationManifest;

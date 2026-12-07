@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { loadFrozenCorpus } from "../src/evaluation/fixture-files.ts";
-import { evaluationMcpConfig, evaluationPrompt, inspectInvestigatorEvents, planRuns } from "../src/evaluation/runner-core.ts";
+import { assertEvaluationDatabasePath, evaluationMcpConfig, evaluationPrompt, inspectInvestigatorEvents, planRuns, usageCost } from "../src/evaluation/runner-core.ts";
 
 const { manifest } = loadFrozenCorpus("evaluation/synthetic");
 const run = planRuns(manifest, "discovery")[0];
@@ -100,6 +100,24 @@ test("report capture fails closed on malformed arguments and missing report call
 
   const missing = events().slice(0, 1);
   assert.match(errorOf(inspectInvestigatorEvents(missing, expected)), /expected one report/);
+});
+
+test("token usage pricing includes cache and rejects invalid values", () => {
+  const cost = usageCost(
+    { input: 1_000_000, output: 500_000, cache_read: 200_000, cache_write: 100_000 },
+    { input: 2, output: 4, cache_read: 0.5, cache_write: 2 },
+  );
+  assert.ok(Math.abs(cost - 4.3) < 1e-12);
+  assert.throws(() => usageCost(
+    { input: -1, output: 0, cache_read: 0, cache_write: 0 },
+    { input: 2, output: 4, cache_read: 0.5, cache_write: 2 },
+  ), /non-negative/);
+});
+
+test("evaluation database path rejects normal names and configured DB collisions", () => {
+  assert.doesNotThrow(() => assertEvaluationDatabasePath("/tmp/eval/synthetic.db", "/tmp/real/agentlens.db"));
+  assert.throws(() => assertEvaluationDatabasePath("/tmp/eval/agentlens.db"), /synthetic\.db/);
+  assert.throws(() => assertEvaluationDatabasePath("/tmp/eval/synthetic.db", "/tmp/eval/synthetic.db"), /must differ/);
 });
 
 test("evaluation MCP allowlist excludes fleet evidence and keeps publication approval-gated", () => {

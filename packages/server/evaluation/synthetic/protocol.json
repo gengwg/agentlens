@@ -14,6 +14,8 @@
   "baseline": "Every non-baseline run names its own scenario's full/0 run and must have the same frozen full-trace SHA-256.",
   "split_policy": "Development uses discovery only. Confirmation requires --split confirmation or --split all; related families never cross splits. Only the selected split is materialized in SQLite.",
   "evidence_access": "Only get_session_trace, export_trace_json and publish_incident_report are enabled. Trace reads require the exact pinned snapshot; fleet tools are disabled and every pinned read must return a correlated successful response.",
+  "database_safety": "Use a new or matching evaluation output directory with synthetic.db. Reject collisions with AGENTLENS_DB and any pre-existing non-evaluation session, turn or event.",
+  "budget": "Require a current token price and approved dollar ceiling. Record derived cost from all token usage, including resumed runs, and stop before further model calls at the ceiling.",
   "report_only": "Capture publish_incident_report arguments at the existing approval gate. Never approve the call, publish a report, modify a live trace or remediate.",
   "correctness": "Exact expected code set and exact generator-known root-cause id. Confidence, quote provenance and trace resolution are separate metrics."
 }

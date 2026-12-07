@@ -1,5 +1,5 @@
 import { FAILURE_CODES, type FailureCode } from "../failure-codes.js";
-import { quoteInTrace } from "../trace-evidence.js";
+import { evidenceTexts, quoteInTexts } from "../trace-evidence.js";
 import { ABLATED_ARMS, ABLATION_ARMS, type AblationArm, type AblatedArm, type SyntheticTrace, type TraceTarget } from "./ablations.js";
 import { contentHash, traceHash } from "./hash.js";
 import { syntheticRunIdentity } from "./identity.js";
@@ -104,7 +104,8 @@ function scoreReport(
       return invalid("evidence quotes must be strings of 8 to 240 characters");
     }
   }
-  const quoteValid = value.evidence.every((entry: { quote: string }) => quoteInTrace(trace.events, entry.quote));
+  const texts = evidenceTexts(trace.events);
+  const quoteValid = value.evidence.every((entry: { quote: string }) => quoteInTexts(texts, entry.quote));
 
   const exactCode = sameSet(uniqueCodes, [...scenario.expected_codes].sort());
   const exactRoot = rootCause === scenario.root_cause;

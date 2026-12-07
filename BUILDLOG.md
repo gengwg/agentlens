@@ -921,12 +921,14 @@ metadata still says `sameArgs: true`; the decisive loop ablation now nulls that
 field too. Review also caught diagnosis-bearing session titles and fleet/full-trace
 side channels. Model-visible IDs are now opaque, titles neutral, only the selected
 split is materialized, fleet tools are disabled, and a successful pinned trace
-read plus a real approval action are required. The healthy control uses `other` plus
-`no-failure` because the existing report vocabulary has no `none`. Live model
-results are blocked because TrueForge is not running locally; no model result is
-inferred from deterministic tests.
+read plus a real approval action are required. PR review then added JSON-only and
+expected-content guards for decisive targets, existing-database identity checks,
+and a token-priced approved cost ceiling that includes resumed runs. The healthy
+control uses `other` plus `no-failure` because the existing report vocabulary has
+no `none`. Live model results remain pending plan and cost approval; no model
+result is inferred from deterministic tests.
 
-Verification: 202 server tests and 6 web tests, server typecheck, web production
+Verification: 205 server tests and 6 web tests, server typecheck, web production
 build, frozen-corpus regeneration, the 40-run dry plan, and an offline scoring CLI
 check pass. The CLI check used one labeled test prediction under `/tmp/opencode`;
 it is not saved or reported as a model result.

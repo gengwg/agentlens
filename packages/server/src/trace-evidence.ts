@@ -5,10 +5,14 @@ export const normalizeEvidenceQuote = (s: string) => s.replace(/\\+[nrt]/g, " ")
 // JSON text, not just string values: the trace tools show tool arguments as
 // JSON, so a quote can include keys and the quotes around a value.
 export function evidenceTexts(events: { raw: unknown }[]): string[] {
-  return events.map((event) => normalizeEvidenceQuote(JSON.stringify(event.raw)));
+  return events.map((event) => normalizeEvidenceQuote(JSON.stringify(event.raw) ?? ""));
+}
+
+export function quoteInTexts(texts: string[], quote: string): boolean {
+  const needle = normalizeEvidenceQuote(quote);
+  return needle.length >= 8 && texts.some((text) => text.includes(needle));
 }
 
 export function quoteInTrace(events: { raw: unknown }[], quote: string): boolean {
-  const needle = normalizeEvidenceQuote(quote);
-  return needle.length >= 8 && evidenceTexts(events).some((text) => text.includes(needle));
+  return quoteInTexts(evidenceTexts(events), quote);
 }

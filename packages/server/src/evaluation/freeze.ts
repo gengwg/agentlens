@@ -3,7 +3,9 @@ import { canonicalJson } from "./hash.js";
 import { loadFrozenCorpus, writeFrozenCorpus } from "./fixture-files.js";
 
 const write = process.argv.includes("--write");
-const directory = resolve(process.argv.find((arg) => arg.endsWith("synthetic")) ?? "evaluation/synthetic");
+const corpusFlag = process.argv.indexOf("--corpus");
+if (corpusFlag >= 0 && !process.argv[corpusFlag + 1]) throw new Error("--corpus requires a directory");
+const directory = resolve(corpusFlag >= 0 ? process.argv[corpusFlag + 1]! : "evaluation/synthetic");
 process.env.AGENTLENS_DB = ":memory:";
 const { generateSyntheticCorpus } = await import("./corpus-store.js");
 const generated = generateSyntheticCorpus();

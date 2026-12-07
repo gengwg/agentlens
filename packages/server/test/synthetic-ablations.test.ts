@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { applyAblation, type SyntheticTrace, type TraceTarget } from "../src/evaluation/ablations.ts";
+import { evidenceTexts, quoteInTrace } from "../src/trace-evidence.ts";
 
 function trace(): SyntheticTrace {
   return {
@@ -90,8 +91,17 @@ test("ablations fail closed on missing ids, paths and unsafe path segments", () 
     { kind: "event-raw", id: "e2", path: ["missing"] },
     { kind: "turn", id: "missing", path: ["error"] },
     { kind: "event-raw", id: "e2", path: ["__proto__", "polluted"] },
+    { kind: "event-raw", id: "e2", path: ["content"], expected: "a different event" },
+    { kind: "event-raw", id: "e2", path: ["content"], value: () => "not JSON" },
   ];
   for (const target of targets) {
     assert.throws(() => applyAblation(trace(), "decisive-evidence-removed", [target]));
   }
+});
+
+test("evidence normalization handles non-JSON raw values without throwing", () => {
+  const events = [{ raw: undefined }, { raw: { content: "usable evidence" } }];
+  assert.deepEqual(evidenceTexts(events), ["", '{"content":"usable evidence"}']);
+  assert.equal(quoteInTrace(events, "usable evidence"), true);
+  assert.equal(quoteInTrace([{ raw: undefined }], "usable evidence"), false);
 });

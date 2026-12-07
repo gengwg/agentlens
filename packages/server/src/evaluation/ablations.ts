@@ -1,3 +1,5 @@
+import { canonicalJson } from "./hash.js";
+
 export const ABLATED_ARMS = ["tool-output-removed", "timing-removed", "decisive-evidence-removed"] as const;
 export const ABLATION_ARMS = ["full", ...ABLATED_ARMS] as const;
 export type AblationArm = (typeof ABLATION_ARMS)[number];
@@ -18,9 +20,9 @@ export type SyntheticTrace = {
 };
 
 export type TraceTarget =
-  | { kind: "event-raw"; id: string; path: string[]; value?: unknown }
-  | { kind: "turn"; id: string; path: string[]; value?: unknown }
-  | { kind: "retries"; path: string[]; value?: unknown }
+  | { kind: "event-raw"; id: string; path: string[]; value?: unknown; expected?: unknown }
+  | { kind: "turn"; id: string; path: string[]; value?: unknown; expected?: unknown }
+  | { kind: "retries"; path: string[]; value?: unknown; expected?: unknown }
   | { kind: "timing" };
 
 const TOOL_OUTPUT_PLACEHOLDER = "[REDACTED:tool-output]";
@@ -37,7 +39,25 @@ function removeTiming(trace: SyntheticTrace) {
   for (const retry of trace.retries) retry.gapSeconds = null;
 }
 
-function setPath(owner: Record<string, any>, path: string[], value: unknown, id: string) {
+function assertJson(value: unknown, id: string, seen = new Set<object>()): void {
+  if (value === null || typeof value === "string" || typeof value === "boolean") return;
+  if (typeof value === "number" && Number.isFinite(value)) return;
+  if (typeof value !== "object") throw new Error(`Non-JSON decisive-evidence value for ${id}`);
+  if (seen.has(value)) throw new Error(`Cyclic decisive-evidence value for ${id}`);
+  seen.add(value);
+  if (Array.isArray(value)) {
+    value.forEach((entry) => assertJson(entry, id, seen));
+  } else {
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) throw new Error(`Non-plain decisive-evidence value for ${id}`);
+    Object.values(value).forEach((entry) => assertJson(entry, id, seen));
+  }
+  seen.delete(value);
+}
+
+function setPath(owner: Record<string, any>, path: string[], value: unknown, id: string, expected?: { value: unknown }) {
+  assertJson(value, id);
+  if (expected) assertJson(expected.value, id);
   if (!path.length || path.some((part) => ["__proto__", "prototype", "constructor"].includes(part))) {
     throw new Error(`Unsafe or empty decisive-evidence path for ${id}`);
   }
@@ -50,6 +70,9 @@ function setPath(owner: Record<string, any>, path: string[], value: unknown, id:
   }
   const key = path.at(-1)!;
   if (!Object.hasOwn(at, key)) throw new Error(`Missing decisive-evidence path ${path.join(".")} for ${id}`);
+  if (expected && canonicalJson(at[key]) !== canonicalJson(expected.value)) {
+    throw new Error(`Unexpected decisive-evidence content at ${path.join(".")} for ${id}`);
+  }
   at[key] = value;
 }
 
@@ -74,14 +97,18 @@ export function applyAblation(trace: SyntheticTrace, arm: AblationArm, targets: 
     }
     if (target.kind === "retries") {
       if (!out.retries.length) throw new Error("Missing decisive-evidence retries");
-      for (const retry of out.retries) setPath(retry, target.path, target.value !== undefined ? target.value : "[REDACTED:decisive-evidence:retries]", "retries");
+      for (const retry of out.retries) {
+        setPath(retry, target.path, target.value !== undefined ? target.value : "[REDACTED:decisive-evidence:retries]", "retries",
+          "expected" in target ? { value: target.expected } : undefined);
+      }
       continue;
     }
     const owner = target.kind === "event-raw"
       ? out.events.find((event) => event.id === target.id)?.raw
       : out.turns.find((turn) => turn.id === target.id);
     if (!owner) throw new Error(`Missing decisive-evidence ${target.kind} id ${target.id}`);
-    setPath(owner, target.path, target.value !== undefined ? target.value : decisivePlaceholder(target.id), target.id);
+    setPath(owner, target.path, target.value !== undefined ? target.value : decisivePlaceholder(target.id), target.id,
+      "expected" in target ? { value: target.expected } : undefined);
   }
   return out;
 }

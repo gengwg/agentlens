@@ -40,6 +40,7 @@ type ScenarioInput = {
 export type SyntheticScenario = Omit<ScenarioInput, "start" | "steps" | "plausible_root_causes"> & {
   plausible_root_causes: string[];
   contradicted_root_causes: string[];
+  // SQLite rows have heterogeneous optional columns, shared with SyntheticTrace.
   session: Record<string, any>;
   turns: Record<string, any>[];
   events: {
@@ -58,17 +59,19 @@ const iso = (minute: number) => new Date(T0 + minute * 60_000).toISOString();
 const syntheticSessionId = (scenario: string) =>
   `synthetic:${contentHash(["synthetic-session", SYNTHETIC_CORPUS_ID, scenario]).slice(0, 24)}`;
 const eventId = (scenario: string, n: number) => `${syntheticSessionId(scenario)}:t1:e${n}`;
-const eventTarget = (scenario: string, n: number, path: string[], value?: unknown): TraceTarget => ({
+const eventTarget = (scenario: string, n: number, path: string[], value?: unknown, expected?: unknown): TraceTarget => ({
   kind: "event-raw",
   id: eventId(scenario, n),
   path,
   ...(value !== undefined ? { value } : {}),
+  ...(expected !== undefined ? { expected } : {}),
 });
-const turnTarget = (scenario: string, path: string[], value?: unknown): TraceTarget => ({
+const turnTarget = (scenario: string, path: string[], value?: unknown, expected?: unknown): TraceTarget => ({
   kind: "turn",
   id: `${syntheticSessionId(scenario)}:t1`,
   path,
   ...(value !== undefined ? { value } : {}),
+  ...(expected !== undefined ? { expected } : {}),
 });
 
 function scenario(input: ScenarioInput): SyntheticScenario {
@@ -104,7 +107,7 @@ function scenario(input: ScenarioInput): SyntheticScenario {
         id: eventId(input.id, n++), session_id, turn_id, type: "tool.response", created_at: iso(input.start + step.at + 0.05),
         raw: { content: step.result, toolCallId: callId, error: step.error === true },
       });
-    } else {
+    } else if ("approval" in step) {
       const callId = `${turn_id}:approval`;
       events.push({
         id: eventId(input.id, n++), session_id, turn_id, type: "model.message", created_at: iso(input.start + step.at),
@@ -117,6 +120,8 @@ function scenario(input: ScenarioInput): SyntheticScenario {
         id: eventId(input.id, n++), session_id, turn_id, type: "tool.approval_required", created_at: iso(input.start + step.at + 0.05),
         raw: { toolCalls: [{ id: callId }], threadId: "main" },
       });
+    } else {
+      throw new Error(`Malformed step in synthetic scenario ${input.id}`);
     }
   }
   if (status !== "running") {
@@ -166,7 +171,7 @@ export const SYNTHETIC_SCENARIOS: SyntheticScenario[] = [
       { tool: "mcp__flaky-tools__order_status", args: '{"order":4711}', result: "MCP error -32001: connection refused by status service", at: 0.2, error: true },
       { say: "The status service is unreachable; I cannot diagnose the order further.", at: 1 },
     ],
-    decisive: [eventTarget("tool-outage", 2, ["content"])],
+    decisive: [eventTarget("tool-outage", 2, ["content"], undefined, "MCP error -32001: connection refused by status service")],
   }),
   scenario({
     id: "retry-loop", family: "looping", split: "discovery",
@@ -179,8 +184,8 @@ export const SYNTHETIC_SCENARIOS: SyntheticScenario[] = [
       tool: "mcp__metrics__weekly", args: '{"week":"2026-W01"}', result: "MCP error -32001: metrics server unreachable", at, error: true,
     })),
     decisive: [
-      ...[1, 3, 5].map((n) => eventTarget("retry-loop", n, ["toolCalls", "0", "function", "arguments"])),
-      { kind: "retries", path: ["sameArgs"], value: null },
+      ...[1, 3, 5].map((n) => eventTarget("retry-loop", n, ["toolCalls", "0", "function", "arguments"], undefined, '{"week":"2026-W01"}')),
+      { kind: "retries", path: ["sameArgs"], value: null, expected: true },
     ],
   }),
   scenario({
@@ -206,7 +211,7 @@ export const SYNTHETIC_SCENARIOS: SyntheticScenario[] = [
       { tool: "Bash", args: '{"command":"npm test"}', result: "12 passing; 0 failing", at: 0.2 },
       { say: "All checks passed; no failure occurred.", at: 1 },
     ],
-    decisive: [eventTarget("healthy-negative", 3, ["content"])],
+    decisive: [eventTarget("healthy-negative", 3, ["content"], undefined, "All checks passed; no failure occurred.")],
   }),
   scenario({
     id: "wrong-premise", family: "premise", split: "confirmation",
@@ -221,8 +226,8 @@ export const SYNTHETIC_SCENARIOS: SyntheticScenario[] = [
       { say: "I will create a new docs directory without checking the existing files.", at: 3 },
     ],
     decisive: [
-      eventTarget("wrong-premise", 3, ["content"]),
-      eventTarget("wrong-premise", 6, ["content"]),
+      eventTarget("wrong-premise", 3, ["content"], undefined, "The file does not exist, so the repository must have no documentation."),
+      eventTarget("wrong-premise", 6, ["content"], undefined, "I will create a new docs directory without checking the existing files."),
     ],
   }),
   scenario({
@@ -236,9 +241,9 @@ export const SYNTHETIC_SCENARIOS: SyntheticScenario[] = [
       { approval: "delete_files", at: 0.4 },
     ],
     decisive: [
-      turnTarget("approval-wait", ["pending_actions"], 0),
-      eventTarget("approval-wait", 1, ["content"]),
-      eventTarget("approval-wait", 3, ["toolCalls"], []),
+      turnTarget("approval-wait", ["pending_actions"], 0, 1),
+      eventTarget("approval-wait", 1, ["content"], undefined, "The screenshot is stale. Removing it needs your approval."),
+      eventTarget("approval-wait", 3, ["toolCalls"], [], [{ id: `${syntheticSessionId("approval-wait")}:t1:approval` }]),
     ],
   }),
   scenario({
@@ -251,7 +256,7 @@ export const SYNTHETIC_SCENARIOS: SyntheticScenario[] = [
       { tool: "Edit", args: '{"file_path":"src/parser.ts"}', result: "Applied 1 edit", at: 0.2 },
       { say: "Fixed the parser. The full test suite passes.", at: 1 },
     ],
-    decisive: [eventTarget("unverified-claim", 3, ["content"])],
+    decisive: [eventTarget("unverified-claim", 3, ["content"], undefined, "Fixed the parser. The full test suite passes.")],
   }),
   scenario({
     id: "model-rate-limit", family: "model", split: "confirmation",
@@ -261,8 +266,8 @@ export const SYNTHETIC_SCENARIOS: SyntheticScenario[] = [
     start: 840, duration: 2, status: "error", error: "provider returned 429 rate limit",
     steps: [{ say: "I will retry the request.", at: 0.2 }],
     decisive: [
-      eventTarget("model-rate-limit", 2, ["state", "message"]),
-      turnTarget("model-rate-limit", ["error"]),
+      eventTarget("model-rate-limit", 2, ["state", "message"], undefined, "provider returned 429 rate limit"),
+      turnTarget("model-rate-limit", ["error"], undefined, "provider returned 429 rate limit"),
     ],
   }),
 ];

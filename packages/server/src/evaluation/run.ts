@@ -1,8 +1,8 @@
 import { copyFileSync, existsSync, mkdirSync, readdirSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { loadFrozenCorpus, readJsonFile, writeJsonFile } from "./fixture-files.js";
 import { canonicalJson, contentHash, traceHash } from "./hash.js";
-import { evaluationMcpConfig, evaluationPrompt, inspectInvestigatorEvents, planRuns } from "./runner-core.js";
+import { assertEvaluationDatabasePath, evaluationMcpConfig, evaluationPrompt, inspectInvestigatorEvents, planRuns, usageCost } from "./runner-core.js";
 import { scoreEvaluationWithSplits, type PredictionRecord } from "./score.js";
 
 function option(name: string): string | undefined {
@@ -41,7 +41,7 @@ async function main() {
     full_trace_repeats_first: true,
     output,
     provider_model: "read from the registered investigator only after live approval",
-    estimated_cost_usd: Number.isFinite(estimate) && estimate >= 0 ? estimate : "not supplied",
+    estimated_cost_usd: Number.isFinite(estimate) && estimate >= 0 ? estimate : null,
   };
   if (!live) {
     console.log(JSON.stringify(summary, null, 2));
@@ -51,22 +51,28 @@ async function main() {
   if (process.env.AGENTLENS_EVAL_APPROVED !== "1") throw new Error("Refusing live model calls without AGENTLENS_EVAL_APPROVED=1");
   if (!Number.isFinite(estimate) || estimate < 0) throw new Error("Set AGENTLENS_EVAL_COST_USD to the approved estimated cost");
 
-  mkdirSync(join(output, "predictions"), { recursive: true });
+  const configPath = join(output, "config.json");
   const dbPath = join(output, "synthetic.db");
-  if (basename(dbPath) === "agentlens.db") throw new Error("Refusing the normal AgentLens database");
+  assertEvaluationDatabasePath(dbPath, process.env.AGENTLENS_DB);
+  if (existsSync(dbPath) && !existsSync(configPath)) {
+    throw new Error("Refusing an existing database without an evaluation config; choose a new output directory");
+  }
+  mkdirSync(join(output, "predictions"), { recursive: true });
   process.env.AGENTLENS_DB = dbPath;
 
   // These imports open the evaluation database, so they must follow the path guard.
-  const [{ TrueForge }, { db }, { generateSyntheticCorpus }, { startMcpServer }, { sessionInvestigationPrompt }, { maskText }] = await Promise.all([
+  const [{ TrueForge }, { db }, { assertOnlySyntheticSessions, generateSyntheticCorpus }, { startMcpServer }, { sessionInvestigationPrompt }, { maskText }, { loadPrices, priceFor }] = await Promise.all([
     import("@truefoundry/trueforge-sdk"),
     import("../db.js"),
     import("./corpus-store.js"),
     import("../mcp.js"),
     import("../investigations.js"),
     import("../redact-secrets.js"),
+    import("../prices.js"),
   ]);
-  const generated = generateSyntheticCorpus(split);
   const selectedManifest = { ...manifest, scenarios: manifest.scenarios.filter((scenario) => split === "all" || scenario.split === split) };
+  assertOnlySyntheticSessions(selectedManifest.scenarios.map((scenario) => scenario.session_id));
+  const generated = generateSyntheticCorpus(split);
   if (canonicalJson(generated.manifest) !== canonicalJson(selectedManifest)) throw new Error("Generated corpus differs from frozen fixtures");
 
   const snapshotStatement = db.prepare(
@@ -116,6 +122,11 @@ async function main() {
     if (!investigator) throw new Error("Registered investigator agent not found");
     const originalSpec = investigator.manifest;
     if (originalSpec.mcpServers?.length !== 1) throw new Error("Expected the investigator to use exactly one AgentLens MCP server");
+    await loadPrices();
+    const models = await api("GET", "/models");
+    const configuredModel = models.data?.find((model: any) => model.name === originalSpec.model.name);
+    const price = priceFor(originalSpec.model.name) ?? priceFor(configuredModel?.model_id);
+    if (!price) throw new Error(`No current token price found for ${originalSpec.model.name}; refusing unbudgeted model calls`);
     const spec = {
       ...originalSpec,
       mcpServers: [evaluationMcpConfig(mcpName)],
@@ -132,8 +143,9 @@ async function main() {
       mcp: spec.mcpServers[0],
       report_only: true,
       estimated_cost_usd: estimate,
+      approved_cost_ceiling_usd: estimate,
+      price_per_million_usd: price,
     };
-    const configPath = join(output, "config.json");
     if (existsSync(configPath) && canonicalJson(readJsonFile(configPath)) !== canonicalJson(config)) {
       throw new Error("Existing run configuration differs; choose a new output directory");
     }
@@ -142,6 +154,21 @@ async function main() {
     copyFileSync(join(directory, "limitations.md"), join(output, "limitations.md"));
     copyFileSync(join(directory, "protocol.json"), join(output, "protocol.json"));
 
+    let derivedCost = 0;
+    let pricedRuns = 0;
+    const recordCost = (usage: PredictionRecord["usage"]) => {
+      if (!usage) throw new Error("Prediction is missing token usage; cannot enforce the approved cost ceiling");
+      derivedCost += usageCost(usage, price);
+      pricedRuns++;
+      writeJsonFile(join(output, "cost.json"), {
+        method: "derived from recorded token usage and the configured per-million-token price",
+        approved_cost_ceiling_usd: estimate,
+        derived_cost_usd: derivedCost,
+        price_per_million_usd: price,
+        priced_runs: pricedRuns,
+      });
+    };
+
     for (const run of planned) {
       const path = predictionPath(output, run.run_id);
       if (existsSync(path)) {
@@ -149,9 +176,12 @@ async function main() {
         if (existingPrediction.run_id !== run.run_id || existingPrediction.trace_sha256 !== run.trace_sha256) {
           throw new Error(`Existing prediction identity or hash changed: ${run.run_id}`);
         }
+        recordCost(existingPrediction.usage);
+        if (derivedCost > estimate) throw new Error(`Existing predictions exceed the approved cost ceiling at $${derivedCost.toFixed(4)}`);
         console.log(`skip ${run.run_id}`);
         continue;
       }
+      if (derivedCost >= estimate) throw new Error(`Approved cost ceiling reached at $${derivedCost.toFixed(4)}; stopping before ${run.run_id}`);
       const scenario = manifest.scenarios.find((candidate) => candidate.id === run.scenario_id)!;
       const base: PredictionRecord = {
         ...run,
@@ -199,7 +229,9 @@ async function main() {
       }
       base.usage = usage;
       writeJsonFile(path, base);
-      console.log(`${base.status === "ok" ? "captured" : "failed"} ${run.run_id}`);
+      recordCost(usage);
+      console.log(`${base.status === "ok" ? "captured" : "failed"} ${run.run_id}; derived cost $${derivedCost.toFixed(4)}`);
+      if (derivedCost > estimate) throw new Error(`Approved cost ceiling exceeded at $${derivedCost.toFixed(4)}; no further model runs will start`);
     }
 
     const predictions = readdirSync(join(output, "predictions"))
