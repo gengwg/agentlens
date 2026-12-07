@@ -291,8 +291,9 @@ async function main() {
           if (!completeEvents.some((event: any) => event.type === "turn.update")) {
             completeEvents.push({ type: "turn.update", state: current.state });
           }
-          // Deltas can have empty argument fragments; persisted events are complete.
-          events.splice(0, events.length, ...completeEvents);
+          // Deltas can have empty argument fragments; merge complete persisted
+          // events without discarding anything only the live stream delivered.
+          events.push(...completeEvents);
           recovered = true;
           sawPaused = true;
           sawTerminal = true;
@@ -315,10 +316,9 @@ async function main() {
               recordTurnMetrics(message.state.metrics);
             }
           }
-        } catch (error) {
-          // Current TrueForge emits paused turn.update before the pinned SDK knows that event.
-          const text = error instanceof Error ? error.message : String(error);
-          if (!text.includes("turn.update") || !text.includes("paused")) throw error;
+        } catch {
+          // Any stream failure is recoverable only if the raw turn state proves
+          // it is paused at approval; otherwise recovery throws and the run fails.
           await recoverPausedTurn();
         } finally {
           clearTimeout(timer);
