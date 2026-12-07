@@ -216,8 +216,10 @@ async function main() {
         usage_complete: false,
       };
       const usage = { input: 0, output: 0, cache_read: 0, cache_write: 0 };
+      const messageUsages = new Map<string, typeof usage>();
       let hasUsage = false;
-      let sawTurnDone = false;
+      let sawTerminal = false;
+      let sawPaused = false;
       // A crash after turn acceptance must leave an incomplete, resume-blocking record.
       base.usage = usage;
       writeJsonFile(path, base);
@@ -236,6 +238,34 @@ async function main() {
             throw new Error("Per-run token allowance exceeded; aborting the investigator stream");
           }
         };
+        const recordMessageUsage = (message: Record<string, any>) => {
+          if (!message.usage) return;
+          if (!message.id || message.usage.inputTokens === undefined || message.usage.outputTokens === undefined) {
+            throw new Error("Message usage is missing an id or input/output tokens");
+          }
+          messageUsages.set(message.id, {
+            input: Number(message.usage.inputTokens),
+            output: Number(message.usage.outputTokens),
+            cache_read: Number(message.usage.cacheReadTokens ?? 0),
+            cache_write: Number(message.usage.cacheWriteTokens ?? 0),
+          });
+          for (const key of ["input", "output", "cache_read", "cache_write"] as const) {
+            usage[key] = [...messageUsages.values()].reduce((sum, current) => sum + current[key], 0);
+          }
+          hasUsage = true;
+          checkAllowance();
+        };
+        const recordTurnMetrics = (metrics: Record<string, any>) => {
+          const input = metrics.totalInputTokens ?? metrics.total_input_tokens;
+          const output = metrics.totalOutputTokens ?? metrics.total_output_tokens;
+          if (input === undefined || output === undefined) throw new Error("Turn metrics are missing input/output token totals");
+          usage.input = Number(input);
+          usage.output = Number(output);
+          usage.cache_read = Number(metrics.totalCacheReadTokens ?? metrics.total_cache_read_tokens ?? 0);
+          usage.cache_write = Number(metrics.totalCacheWriteTokens ?? metrics.total_cache_write_tokens ?? 0);
+          hasUsage = true;
+          checkAllowance();
+        };
         const stream = await client.sessions.createTurnStream(session.id, {
           input: [{ type: "user.message", content: prompt }],
         }, {
@@ -244,41 +274,57 @@ async function main() {
           stream: { reconnectionEnabled: false },
         });
         const events: unknown[] = [];
+        let turnId: string | undefined;
+        let recovered = false;
+        const recoverPausedTurn = async () => {
+          if (recovered) return;
+          if (!turnId) throw new Error("Stream did not identify its turn");
+          const turns = await api("GET", `/sessions/${session.id}/turns`);
+          const current = turns.data?.find((turn: any) => turn.id === turnId);
+          if (!current || current.state?.status !== "paused") throw new Error("Investigator turn is not paused at approval");
+          const persisted = await api("GET", `/sessions/${session.id}/turns/${turnId}/events?order=asc`);
+          const completeEvents = (persisted.data ?? []).map((event: any) => ({
+            ...event,
+            toolCalls: event.toolCalls ?? event.tool_calls,
+            toolCallId: event.toolCallId ?? event.tool_call_id,
+          }));
+          if (!completeEvents.some((event: any) => event.type === "turn.update")) {
+            completeEvents.push({ type: "turn.update", state: current.state });
+          }
+          // Deltas can have empty argument fragments; persisted events are complete.
+          events.splice(0, events.length, ...completeEvents);
+          recovered = true;
+          sawPaused = true;
+          sawTerminal = true;
+          if (current.state.metrics) recordTurnMetrics(current.state.metrics);
+        };
         try {
           for await (const event of stream) {
             events.push(event);
             // Stream variants share these optional fields; each is validated before use.
             const message = event as any;
-            if (message.type === "model.message") {
-              if (!message.usage || message.usage.inputTokens === undefined || message.usage.outputTokens === undefined) {
-                throw new Error("Model message is missing input/output token usage");
-              }
-              usage.input += Number(message.usage.inputTokens);
-              usage.output += Number(message.usage.outputTokens);
-              usage.cache_read += Number(message.usage.cacheReadTokens ?? 0);
-              usage.cache_write += Number(message.usage.cacheWriteTokens ?? 0);
-              hasUsage = true;
-              checkAllowance();
+            if (message.type === "turn.created") turnId = message.turnId ?? message.turn_id;
+            if (message.type === "model.message" || message.type === "model.message.delta") recordMessageUsage(message);
+            if (message.type === "turn.done") sawTerminal = true;
+            if (message.type === "turn.update" && message.state?.status === "paused") {
+              sawPaused = true;
+              sawTerminal = true;
             }
-            if (message.type === "turn.done") sawTurnDone = true;
-            if (message.type === "turn.done" && message.state?.metrics) {
-              const metrics = message.state.metrics;
-              if (metrics.totalInputTokens === undefined || metrics.totalOutputTokens === undefined) {
-                throw new Error("Turn metrics are missing input/output token totals");
-              }
-              // TrueForge's turn totals are authoritative and include any deltas.
-              usage.input = Number(metrics.totalInputTokens);
-              usage.output = Number(metrics.totalOutputTokens);
-              usage.cache_read = Number(metrics.totalCacheReadTokens ?? 0);
-              usage.cache_write = Number(metrics.totalCacheWriteTokens ?? 0);
-              hasUsage = true;
-              checkAllowance();
+            if ((message.type === "turn.done" || message.type === "turn.update") && message.state?.metrics) {
+              // Turn totals are authoritative and include all message deltas.
+              recordTurnMetrics(message.state.metrics);
             }
           }
+        } catch (error) {
+          // Current TrueForge emits paused turn.update before the pinned SDK knows that event.
+          const text = error instanceof Error ? error.message : String(error);
+          if (!text.includes("turn.update") || !text.includes("paused")) throw error;
+          await recoverPausedTurn();
         } finally {
           clearTimeout(timer);
         }
-        assertCompleteTurnUsage(sawTurnDone, hasUsage);
+        if (sawPaused || !sawTerminal) await recoverPausedTurn();
+        assertCompleteTurnUsage(sawTerminal, hasUsage);
         base.usage_complete = true;
         const captured = inspectInvestigatorEvents(events, {
           session_id: scenario.session_id,

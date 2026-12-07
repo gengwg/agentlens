@@ -64,6 +64,18 @@ test("report capture requires pinned reads and a pending approval, without retai
   const result = inspectInvestigatorEvents(events(), expected);
   assert.deepEqual(result, { report: args });
 
+  const paused = events();
+  const approval = paused[3].state.requiredActions[0];
+  paused[3] = { type: "turn.update", state: { status: "paused" } };
+  paused.splice(3, 0, { type: "tool.approval_required", toolCalls: approval.toolCalls });
+  assert.deepEqual(inspectInvestigatorEvents(paused, expected), { report: args });
+
+  const delta = events();
+  delta[0].type = "model.message.delta";
+  delta[1].type = "model.message.delta";
+  delta.splice(1, 0, { type: "model.message.delta", toolCalls: [{ id: "report-1", function: { name: "publish_incident_report", arguments: "{" } }] });
+  assert.deepEqual(inspectInvestigatorEvents(delta, expected), { report: args });
+
   const liveRead = events();
   liveRead[0].toolCalls[0].function.arguments = JSON.stringify({ session_id: expected.session_id });
   assert.match(errorOf(inspectInvestigatorEvents(liveRead, expected)), /pinned/);
