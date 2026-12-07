@@ -99,6 +99,55 @@ function argumentsOf(call: ToolCall): Record<string, unknown> {
   return parsed;
 }
 
+function mergeToolCalls(previous: ToolCall[] | undefined, incoming: ToolCall[] | undefined) {
+  if (!previous) return incoming;
+  if (!incoming) return previous;
+  const merged = new Map<string, ToolCall>();
+  for (const [index, call] of previous.entries()) merged.set(call.id ?? `previous:${index}`, call);
+  for (const [index, call] of incoming.entries()) {
+    const key = call.id ?? `incoming:${index}`;
+    const prior = merged.get(key);
+    if (!prior) {
+      merged.set(key, call);
+      continue;
+    }
+    const previousArgs = prior.function?.arguments;
+    const incomingArgs = call.function?.arguments;
+    let args = incomingArgs ?? previousArgs;
+    if (typeof previousArgs === "string" && typeof incomingArgs === "string") {
+      if (previousArgs.length > incomingArgs.length) args = previousArgs;
+      else if (previousArgs.length < incomingArgs.length) args = incomingArgs;
+      else if (previousArgs !== incomingArgs) throw new Error(`Conflicting tool arguments for ${key}`);
+    }
+    merged.set(key, { ...prior, ...call, function: { ...prior.function, ...call.function, arguments: args } });
+  }
+  return [...merged.values()];
+}
+
+export function mergeRecoveredEvents(liveEvents: any[], persistedEvents: any[]) {
+  const merged = new Map<string, any>();
+  for (const [source, list] of [["live", liveEvents], ["persisted", persistedEvents]] as const) {
+    for (const [index, event] of list.entries()) {
+      const key = event.id ?? `${source}:${index}`;
+      const previous = merged.get(key);
+      if (!previous) {
+        merged.set(key, event);
+        continue;
+      }
+      const messageTypes = new Set(["model.message", "model.message.delta"]);
+      if (previous.type !== event.type && !(messageTypes.has(previous.type) && messageTypes.has(event.type))) {
+        throw new Error(`Conflicting event id ${key} (${previous.type} versus ${event.type})`);
+      }
+      merged.set(key, {
+        ...previous,
+        ...event,
+        ...(previous.toolCalls || event.toolCalls ? { toolCalls: mergeToolCalls(previous.toolCalls, event.toolCalls) } : {}),
+      });
+    }
+  }
+  return [...merged.values()];
+}
+
 export function inspectInvestigatorEvents(
   events: unknown[],
   expected: { session_id: string; snapshot_id: string; investigation_id: string; turn_id: string },
@@ -177,9 +226,7 @@ export function inspectInvestigatorEvents(
     : Array.isArray(pausedRequired) ? pausedRequired : [];
   const hasStateActions = (done && Array.isArray(done.state.requiredActions)) || (paused && Array.isArray(pausedRequired));
   const directApprovalEvents = hasStateActions ? [] : approvalEvents;
-  const boundApprovalEvents = expected.turn_id
-    ? directApprovalEvents.filter((event) => (event.turnId ?? event.turn_id) === expected.turn_id)
-    : directApprovalEvents;
+  const boundApprovalEvents = directApprovalEvents.filter((event) => (event.turnId ?? event.turn_id) === expected.turn_id);
   if (boundApprovalEvents.length !== directApprovalEvents.length) return { error: "approval event belongs to a different turn" };
   const pending = [...boundApprovalEvents, ...required]
     .filter((action: Record<string, any>) => action.type === "tool.approval_required")

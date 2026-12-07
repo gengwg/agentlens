@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import { loadFrozenCorpus, readJsonFile, writeJsonFile } from "./fixture-files.js";
 import { canonicalJson, contentHash, traceHash } from "./hash.js";
 import {
-  assertCompleteTurnUsage, assertEvaluationDatabasePath, COST_EPSILON, evaluationMcpConfig, evaluationPrompt, inspectInvestigatorEvents,
+  assertCompleteTurnUsage, assertEvaluationDatabasePath, COST_EPSILON, evaluationMcpConfig, evaluationPrompt, inspectInvestigatorEvents, mergeRecoveredEvents,
   planRuns, SYNTHETIC_RUN_TOKEN_ALLOWANCE, usageCost,
 } from "./runner-core.js";
 import type { EvaluationUsage } from "./runner-core.js";
@@ -235,7 +235,8 @@ async function main() {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(new Error("investigator turn timed out")), timeout * 1000);
         const checkAllowance = () => {
-          if (usageCost(aggregateUsage ?? usage, price) > perRunAllowance + COST_EPSILON) {
+          const currentCost = Math.max(usageCost(usage, price), aggregateUsage ? usageCost(aggregateUsage, price) : 0);
+          if (currentCost > perRunAllowance + COST_EPSILON) {
             controller.abort(new Error("per-run token allowance exceeded"));
             throw new Error("Per-run token allowance exceeded; aborting the investigator stream");
           }
@@ -284,6 +285,8 @@ async function main() {
         const recoverPausedTurn = async () => {
           if (recovered) return;
           if (!turnId) throw new Error("Stream did not identify its turn");
+          // Raw API types are version-dependent; only the narrow fields used
+          // here are accepted, with array/status validation before merging.
           const turns = await api("GET", `/sessions/${session.id}/turns`);
           if (!Array.isArray(turns.data)) throw new Error("Malformed turns response from TrueForge");
           const current = turns.data.find((turn: any) => turn.id === turnId);
@@ -299,30 +302,15 @@ async function main() {
           if (!completeEvents.some((event: any) => event.type === "turn.update")) {
             completeEvents.push({ type: "turn.update", state: current.state });
           }
-          // Deltas can have empty argument fragments. Persisted rows replace
-          // same-id fragments without discarding live-only events.
-          const merged = new Map<string, any>();
-          let collisions = 0;
-          for (const [source, list] of [["live", events], ["persisted", completeEvents]] as const) {
-            for (const [index, event] of list.entries()) {
-              const key = event.id ?? `${source}:${index}`;
-              const previous = merged.get(key);
-              if (previous) {
-                collisions++;
-                const messageTypes = new Set(["model.message", "model.message.delta"]);
-                const compatible = previous.type === event.type || (messageTypes.has(previous.type) && messageTypes.has(event.type));
-                if (!compatible) throw new Error(`Conflicting event id ${key} (${previous.type} versus ${event.type})`);
-              }
-              merged.set(key, event);
-            }
-          }
-          base.recovery_collisions = collisions;
-          events.splice(0, events.length, ...merged.values());
+          // Deltas can have empty argument fragments. Merge only content that
+          // preserves or completes the live evidence, rejecting true conflicts.
+          events.splice(0, events.length, ...mergeRecoveredEvents(events, completeEvents));
           recovered = true;
           sawPaused = true;
           sawTerminal = true;
           if (current.state.metrics) recordTurnMetrics(current.state.metrics);
         };
+        let streamFailure: unknown;
         try {
           for await (const event of stream) {
             events.push(event);
@@ -341,20 +329,22 @@ async function main() {
               recordTurnMetrics(message.state.metrics);
             }
           }
-        } catch (streamError) {
-          // Any stream failure is recoverable only if the raw turn state proves
-          // it is paused at approval. Preserve both causes when it is not.
-          try {
-            await recoverPausedTurn();
-          } catch (recoveryError) {
-            const recoveryText = recoveryError instanceof Error ? recoveryError.message : String(recoveryError);
-            const streamText = streamError instanceof Error ? streamError.message : String(streamError);
-            throw new Error(`${recoveryText}; original stream error: ${streamText}`, { cause: streamError });
-          }
+        } catch (error) {
+          streamFailure = error;
         } finally {
           clearTimeout(timer);
         }
-        if (sawPaused || !sawTerminal) await recoverPausedTurn();
+        try {
+          if (sawPaused || !sawTerminal) await recoverPausedTurn();
+        } catch (recoveryError) {
+          if (streamFailure) {
+            const recoveryText = recoveryError instanceof Error ? recoveryError.message : String(recoveryError);
+            const streamText = streamFailure instanceof Error ? streamFailure.message : String(streamFailure);
+            throw new Error(`${recoveryText}; original stream error: ${streamText}`, { cause: streamFailure });
+          }
+          throw recoveryError;
+        }
+        if (streamFailure) throw streamFailure;
         if (aggregateUsage) Object.assign(usage, aggregateUsage);
         assertCompleteTurnUsage(sawTerminal, hasUsage);
         base.usage_complete = true;

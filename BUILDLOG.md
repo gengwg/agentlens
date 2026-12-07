@@ -944,7 +944,7 @@ snake_case turn metrics, and recovers complete persisted events through the raw
 read API. Report inspection no longer depends on empty delta argument fragments.
 Both older `turn.done` and current paused-update approval shapes remain covered.
 
-Verification: 208 server tests and 6 web tests, server typecheck, both builds,
+Verification: 209 server tests and 6 web tests, server typecheck, both builds,
 and diff checks pass. A 20-run discovery split completed with complete usage and
 no incident publication. Earlier failed attempts remain preserved as execution
 failures and are not treated as model correctness results.

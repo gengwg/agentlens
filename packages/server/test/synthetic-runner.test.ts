@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { loadFrozenCorpus } from "../src/evaluation/fixture-files.ts";
 import {
-  assertCompleteTurnUsage, assertEvaluationDatabasePath, COST_EPSILON, evaluationMcpConfig, evaluationPrompt, inspectInvestigatorEvents,
+  assertCompleteTurnUsage, assertEvaluationDatabasePath, COST_EPSILON, evaluationMcpConfig, evaluationPrompt, inspectInvestigatorEvents, mergeRecoveredEvents,
   planRuns, SYNTHETIC_RUN_TOKEN_ALLOWANCE, usageCost,
 } from "../src/evaluation/runner-core.ts";
 
@@ -135,6 +135,27 @@ test("report capture fails closed on malformed arguments and missing report call
   const incomplete = events();
   incomplete[1] = { type: "model.message.delta", toolCalls: [{ id: "report-1", function: { name: "publish_incident_report", arguments: "{" } }] };
   assert.match(errorOf(inspectInvestigatorEvents(incomplete, expected)), /incomplete tool call arguments/);
+});
+
+test("recovery merge completes fragments without losing live evidence", () => {
+  const live = [
+    { id: "message-1", type: "model.message.delta", toolCalls: [{ id: "call-1", function: { name: "publish_incident_report", arguments: "" } }] },
+    { id: "live-only", type: "tool.approval_required" },
+  ];
+  const persisted = [{ id: "message-1", type: "model.message", toolCalls: [{ id: "call-1", function: { name: "publish_incident_report", arguments: '{"ok":true}' } }] }];
+  const merged = mergeRecoveredEvents(live, persisted);
+  assert.equal(merged.length, 2);
+  assert.equal(merged[0].toolCalls[0].function.arguments, '{"ok":true}');
+  assert.equal(merged[1].id, "live-only");
+
+  const richerLive = [{ id: "message-1", type: "model.message.delta", toolCalls: [{ id: "call-1", function: { name: "publish_incident_report", arguments: "longer" } }] }];
+  const shorterPersisted = [{ id: "message-1", type: "model.message", toolCalls: [{ id: "call-1", function: { name: "publish_incident_report", arguments: "x" } }] }];
+  assert.equal(mergeRecoveredEvents(richerLive, shorterPersisted)[0].toolCalls[0].function.arguments, "longer");
+  assert.throws(() => mergeRecoveredEvents(
+    [{ id: "message-1", type: "model.message.delta", toolCalls: [{ id: "call-1", function: { name: "publish_incident_report", arguments: "aa" } }] }],
+    [{ id: "message-1", type: "model.message", toolCalls: [{ id: "call-1", function: { name: "publish_incident_report", arguments: "bb" } }] }],
+  ), /Conflicting tool arguments/);
+  assert.throws(() => mergeRecoveredEvents([{ id: "same", type: "turn.done" }], [{ id: "same", type: "tool.response" }]), /Conflicting event id/);
 });
 
 test("token usage pricing includes cache and rejects invalid values", () => {
