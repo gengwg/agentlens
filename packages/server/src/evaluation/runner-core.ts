@@ -101,11 +101,11 @@ function argumentsOf(call: ToolCall): Record<string, unknown> {
 
 export function inspectInvestigatorEvents(
   events: unknown[],
-  expected: { session_id: string; snapshot_id: string; investigation_id: string },
+  expected: { session_id: string; snapshot_id: string; investigation_id: string; turn_id?: string },
 ): { report: unknown } | { error: string } {
   const reports: { id: string; arguments: Record<string, unknown> }[] = [];
   const processedCalls = new Set<string>();
-  const incompleteCalls = new Set<string>();
+  const incompleteCalls = new Map<string, string>();
   const readCalls = new Map<string, string>();
   const successfulReads = new Set<string>();
   const approvalEvents: Record<string, any>[] = [];
@@ -142,7 +142,7 @@ export function inspectInvestigatorEvents(
           args = argumentsOf(call);
         } catch (error) {
           if (event.type === "model.message.delta") {
-            incompleteCalls.add(key);
+            incompleteCalls.set(key, short);
             continue;
           }
           throw error;
@@ -160,8 +160,8 @@ export function inspectInvestigatorEvents(
   } catch (error) {
     return { error: error instanceof Error ? error.message : String(error) };
   }
-  for (const key of incompleteCalls) {
-    if (!processedCalls.has(key)) return { error: `incomplete tool call arguments for ${key.split("\0")[1]}` };
+  for (const [key, name] of incompleteCalls) {
+    if (!processedCalls.has(key)) return { error: `incomplete tool call arguments for ${name}` };
   }
   if (reports.length !== 1) return { error: `expected one report call, received ${reports.length}` };
   if (readCalls.size === 0) return { error: "report has no pinned trace read" };
@@ -175,7 +175,13 @@ export function inspectInvestigatorEvents(
   const required = done && Array.isArray(done.state.requiredActions)
     ? done.state.requiredActions
     : Array.isArray(pausedRequired) ? pausedRequired : [];
-  const pending = [...approvalEvents, ...required]
+  const hasStateActions = (done && Array.isArray(done.state.requiredActions)) || (paused && Array.isArray(pausedRequired));
+  const directApprovalEvents = hasStateActions ? [] : approvalEvents;
+  const boundApprovalEvents = expected.turn_id
+    ? directApprovalEvents.filter((event) => (event.turnId ?? event.turn_id) === expected.turn_id)
+    : directApprovalEvents;
+  if (boundApprovalEvents.length !== directApprovalEvents.length) return { error: "approval event belongs to a different turn" };
+  const pending = [...boundApprovalEvents, ...required]
     .filter((action: Record<string, any>) => action.type === "tool.approval_required")
     .flatMap((action: Record<string, any>) => Array.isArray(action.toolCalls) ? action.toolCalls : []);
   if (!pending.some((call: Record<string, any>) => call.id === reports[0].id)) {

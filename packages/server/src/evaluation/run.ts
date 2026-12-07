@@ -6,6 +6,7 @@ import {
   assertCompleteTurnUsage, assertEvaluationDatabasePath, COST_EPSILON, evaluationMcpConfig, evaluationPrompt, inspectInvestigatorEvents,
   planRuns, SYNTHETIC_RUN_TOKEN_ALLOWANCE, usageCost,
 } from "./runner-core.js";
+import type { EvaluationUsage } from "./runner-core.js";
 import { scoreEvaluationWithSplits, type PredictionRecord } from "./score.js";
 
 function option(name: string): string | undefined {
@@ -216,7 +217,8 @@ async function main() {
         usage_complete: false,
       };
       const usage = { input: 0, output: 0, cache_read: 0, cache_write: 0 };
-      const messageUsages = new Map<string, typeof usage>();
+      const messageUsages = new Map<string, EvaluationUsage>();
+      let aggregateUsage: EvaluationUsage | undefined;
       let hasUsage = false;
       let sawTerminal = false;
       let sawPaused = false;
@@ -233,12 +235,13 @@ async function main() {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(new Error("investigator turn timed out")), timeout * 1000);
         const checkAllowance = () => {
-          if (usageCost(usage, price) > perRunAllowance + COST_EPSILON) {
+          if (usageCost(aggregateUsage ?? usage, price) > perRunAllowance + COST_EPSILON) {
             controller.abort(new Error("per-run token allowance exceeded"));
             throw new Error("Per-run token allowance exceeded; aborting the investigator stream");
           }
         };
         const recordMessageUsage = (message: Record<string, any>) => {
+          // Deltas without usage are normal; present usage must be complete.
           if (!message.usage) return;
           if (!message.id || message.usage.inputTokens === undefined || message.usage.outputTokens === undefined) {
             throw new Error("Message usage is missing an id or input/output tokens");
@@ -259,10 +262,12 @@ async function main() {
           const input = metrics.totalInputTokens ?? metrics.total_input_tokens;
           const output = metrics.totalOutputTokens ?? metrics.total_output_tokens;
           if (input === undefined || output === undefined) throw new Error("Turn metrics are missing input/output token totals");
-          usage.input = Number(input);
-          usage.output = Number(output);
-          usage.cache_read = Number(metrics.totalCacheReadTokens ?? metrics.total_cache_read_tokens ?? 0);
-          usage.cache_write = Number(metrics.totalCacheWriteTokens ?? metrics.total_cache_write_tokens ?? 0);
+          aggregateUsage = {
+            input: Number(input),
+            output: Number(output),
+            cache_read: Number(metrics.totalCacheReadTokens ?? metrics.total_cache_read_tokens ?? 0),
+            cache_write: Number(metrics.totalCacheWriteTokens ?? metrics.total_cache_write_tokens ?? 0),
+          };
           hasUsage = true;
           checkAllowance();
         };
@@ -285,6 +290,7 @@ async function main() {
           const persisted = await api("GET", `/sessions/${session.id}/turns/${turnId}/events?order=asc`);
           const completeEvents = (persisted.data ?? []).map((event: any) => ({
             ...event,
+            turnId: event.turnId ?? event.turn_id ?? turnId,
             toolCalls: event.toolCalls ?? event.tool_calls,
             toolCallId: event.toolCallId ?? event.tool_call_id,
           }));
@@ -334,12 +340,14 @@ async function main() {
           clearTimeout(timer);
         }
         if (sawPaused || !sawTerminal) await recoverPausedTurn();
+        if (aggregateUsage) Object.assign(usage, aggregateUsage);
         assertCompleteTurnUsage(sawTerminal, hasUsage);
         base.usage_complete = true;
         const captured = inspectInvestigatorEvents(events, {
           session_id: scenario.session_id,
           snapshot_id: run.snapshot_id,
           investigation_id: run.investigation_id,
+          turn_id: turnId,
         });
         if ("error" in captured) {
           base.error = maskText(captured.error);

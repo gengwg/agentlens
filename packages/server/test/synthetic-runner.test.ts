@@ -63,6 +63,7 @@ function errorOf(result: ReturnType<typeof inspectInvestigatorEvents>) {
 test("report capture requires pinned reads and a pending approval, without retaining transcripts", () => {
   const result = inspectInvestigatorEvents(events(), expected);
   assert.deepEqual(result, { report: args });
+  assert.deepEqual(inspectInvestigatorEvents(events(), { ...expected, turn_id: "turn-current" }), { report: args });
 
   const paused = events();
   const approval = paused[3].state.requiredActions[0];
@@ -73,6 +74,12 @@ test("report capture requires pinned reads and a pending approval, without retai
   const noApproval = events();
   noApproval[3] = { type: "turn.update", state: { status: "paused" } };
   assert.match(errorOf(inspectInvestigatorEvents(noApproval, expected)), /no bound tool\.approval_required/);
+
+  const staleApproval = structuredClone(paused);
+  staleApproval[3].turnId = "turn-current";
+  assert.deepEqual(inspectInvestigatorEvents(staleApproval, { ...expected, turn_id: "turn-current" }), { report: args });
+  staleApproval[3].turnId = "turn-other";
+  assert.match(errorOf(inspectInvestigatorEvents(staleApproval, { ...expected, turn_id: "turn-current" })), /different turn/);
 
   const delta = events();
   delta[0].type = "model.message.delta";
