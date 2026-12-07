@@ -107,4 +107,7 @@ test("evidence normalization handles non-JSON raw values without throwing", () =
   assert.deepEqual(evidenceTexts(events), ["", '{"content":"usable evidence"}']);
   assert.equal(quoteInTrace(events, "usable evidence"), true);
   assert.equal(quoteInTrace([{ raw: undefined }], "usable evidence"), false);
+  const circular: any = {};
+  circular.self = circular;
+  assert.deepEqual(evidenceTexts([{ raw: circular }, { raw: 1n }]), ["", ""]);
 });

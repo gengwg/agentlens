@@ -121,6 +121,7 @@ async function main() {
 
     const client = new TrueForge({ baseUrl: trueforgeUrl, maxRetries: 0 });
     const { data: agents } = await client.agents.list();
+    // The SDK list response is narrowed to the manifest fields used below.
     const investigator = (agents as any[]).find((agent) => agent.name === "investigator");
     if (!investigator) throw new Error("Registered investigator agent not found");
     const originalSpec = investigator.manifest;
@@ -246,6 +247,7 @@ async function main() {
         try {
           for await (const event of stream) {
             events.push(event);
+            // Stream variants share these optional fields; each is validated before use.
             const message = event as any;
             if (message.type === "model.message") {
               if (!message.usage || message.usage.inputTokens === undefined || message.usage.outputTokens === undefined) {

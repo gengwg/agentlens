@@ -8,7 +8,13 @@ export const normalizeEvidenceQuote = (s: string) => s.replace(/\\+[nrt]/g, " ")
 // JSON text, not just string values: the trace tools show tool arguments as
 // JSON, so a quote can include keys and the quotes around a value.
 export function evidenceTexts(events: { raw: unknown }[]): string[] {
-  return events.map((event) => normalizeEvidenceQuote(JSON.stringify(event.raw) ?? ""));
+  return events.map((event) => {
+    try {
+      return normalizeEvidenceQuote(JSON.stringify(event.raw) ?? "");
+    } catch {
+      return "";
+    }
+  });
 }
 
 export function quoteInTexts(texts: string[], quote: string): boolean {

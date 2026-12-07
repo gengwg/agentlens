@@ -58,7 +58,10 @@ const T0 = Date.parse("2026-01-01T00:00:00.000Z");
 const iso = (minute: number) => new Date(T0 + minute * 60_000).toISOString();
 const syntheticSessionId = (scenario: string) =>
   `synthetic:${contentHash(["synthetic-session", SYNTHETIC_CORPUS_ID, scenario]).slice(0, 24)}`;
-const eventId = (scenario: string, n: number) => `${syntheticSessionId(scenario)}:t1:e${n}`;
+const turnId = (scenario: string) => `${syntheticSessionId(scenario)}:t1`;
+const eventId = (scenario: string, n: number) => `${turnId(scenario)}:e${n}`;
+const toolCallId = (scenario: string, n: number) => `${turnId(scenario)}:c${n}`;
+const approvalCallId = (scenario: string) => `${turnId(scenario)}:approval`;
 const eventTarget = (scenario: string, n: number, path: string[], value?: unknown, expected?: unknown): TraceTarget => ({
   kind: "event-raw",
   id: eventId(scenario, n),
@@ -68,7 +71,7 @@ const eventTarget = (scenario: string, n: number, path: string[], value?: unknow
 });
 const turnTarget = (scenario: string, path: string[], value?: unknown, expected?: unknown): TraceTarget => ({
   kind: "turn",
-  id: `${syntheticSessionId(scenario)}:t1`,
+  id: turnId(scenario),
   path,
   ...(value !== undefined ? { value } : {}),
   ...(expected !== undefined ? { expected } : {}),
@@ -76,7 +79,7 @@ const turnTarget = (scenario: string, path: string[], value?: unknown, expected?
 
 function scenario(input: ScenarioInput): SyntheticScenario {
   const session_id = syntheticSessionId(input.id);
-  const turn_id = `${session_id}:t1`;
+  const turn_id = turnId(input.id);
   const status = input.status ?? "done";
   const hasApproval = input.steps.some((step) => "approval" in step);
   const events: SyntheticScenario["events"] = [{
@@ -95,7 +98,7 @@ function scenario(input: ScenarioInput): SyntheticScenario {
         raw: { content: step.say, toolCalls: [], model: "synthetic-model", usage: { inputTokens: 100, outputTokens: 20 } },
       });
     } else if ("tool" in step) {
-      const callId = `${turn_id}:c${n}`;
+      const callId = toolCallId(input.id, n);
       events.push({
         id: eventId(input.id, n++), session_id, turn_id, type: "model.message", created_at: iso(input.start + step.at),
         raw: {
@@ -108,7 +111,7 @@ function scenario(input: ScenarioInput): SyntheticScenario {
         raw: { content: step.result, toolCallId: callId, error: step.error === true },
       });
     } else if ("approval" in step) {
-      const callId = `${turn_id}:approval`;
+      const callId = approvalCallId(input.id);
       events.push({
         id: eventId(input.id, n++), session_id, turn_id, type: "model.message", created_at: iso(input.start + step.at),
         raw: {
@@ -185,9 +188,9 @@ export const SYNTHETIC_SCENARIOS: SyntheticScenario[] = [
     })),
     decisive: [
       ...[1, 3, 5].map((n) => eventTarget("retry-loop", n, ["toolCalls", "0", "function", "arguments"], undefined, '{"week":"2026-W01"}')),
-      ...["c1", "c3"].map((call) => ({
+      ...[1, 3].map((call) => ({
         kind: "retries" as const,
-        id: `${syntheticSessionId("retry-loop")}:t1:${call}`,
+        id: toolCallId("retry-loop", call),
         path: ["sameArgs"], value: null, expected: true,
       })),
     ],
@@ -245,9 +248,10 @@ export const SYNTHETIC_SCENARIOS: SyntheticScenario[] = [
       { approval: "delete_files", at: 0.4 },
     ],
     decisive: [
+      // Assert pending_actions is 1, then replace it with 0 for the ablation.
       turnTarget("approval-wait", ["pending_actions"], 0, 1),
       eventTarget("approval-wait", 1, ["content"], undefined, "The screenshot is stale. Removing it needs your approval."),
-      eventTarget("approval-wait", 3, ["toolCalls"], [], [{ id: `${syntheticSessionId("approval-wait")}:t1:approval` }]),
+      eventTarget("approval-wait", 3, ["toolCalls"], [], [{ id: approvalCallId("approval-wait") }]),
     ],
   }),
   scenario({

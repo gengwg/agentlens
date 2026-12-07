@@ -930,7 +930,7 @@ control uses `other` plus `no-failure` because the existing report vocabulary ha
 no `none`. Live model results remain pending plan and cost approval; no model
 result is inferred from deterministic tests.
 
-Verification: 207 server tests and 6 web tests, server typecheck, web production
+Verification: 208 server tests and 6 web tests, server typecheck, web production
 build, frozen-corpus regeneration, the 40-run dry plan, and an offline scoring CLI
 check pass. The CLI check used one labeled test prediction under `/tmp/opencode`;
 it is not saved or reported as a model result.

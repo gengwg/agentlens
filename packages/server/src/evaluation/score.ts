@@ -79,8 +79,9 @@ function scoreReport(
   }
   if (value.investigation_id !== prediction.investigation_id) return invalid("investigation_id is missing or does not match the run");
 
-  const roots = [...value.body.matchAll(/^Root cause: ([a-z0-9][a-z0-9-]*)$/gm)];
-  const confidences = [...value.body.matchAll(/^Confidence: (high|medium|low)$/gm)];
+  const body = value.body.replace(/\r\n?/g, "\n");
+  const roots = [...body.matchAll(/^Root cause: ([a-z0-9][a-z0-9-]*)[ \t]*$/gm)];
+  const confidences = [...body.matchAll(/^Confidence: (high|medium|low)[ \t]*$/gm)];
   if (roots.length !== 1 || confidences.length !== 1) return invalid("body needs exactly one Root cause and one Confidence line");
   const rootCause = roots[0][1];
   if (!rootVocabulary.has(rootCause)) return invalid(`unknown root cause: ${rootCause}`);

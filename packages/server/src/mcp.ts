@@ -8,7 +8,7 @@ import { fleetRetries } from "./retries.js";
 import { fleetSnapshots, investigationById, readSnapshot } from "./investigations.js";
 import { maskText } from "./redact-secrets.js";
 import { FAILURE_CODES } from "./failure-codes.js";
-import { evidenceTexts, MIN_EVIDENCE_QUOTE_LENGTH, normalizeEvidenceQuote } from "./trace-evidence.js";
+import { evidenceTexts, MIN_EVIDENCE_QUOTE_LENGTH, normalizeEvidenceQuote, quoteInTexts } from "./trace-evidence.js";
 
 export { FAILURE_CODES } from "./failure-codes.js";
 
@@ -193,9 +193,8 @@ export function buildMcp(options: McpOptions = {}) {
       const notFound = quotes.filter((q) => {
         const key = `${q.session_id}\0${q.snapshot_id ?? ""}`;
         if (!traces.has(key)) traces.set(key, traceTexts(q.session_id, q.snapshot_id));
-        const needle = normalizeEvidenceQuote(q.quote);
         // Escapes and whitespace normalize away, and every text includes "".
-        return needle.length < MIN_EVIDENCE_QUOTE_LENGTH || !traces.get(key)?.some((s) => s.includes(needle));
+        return !quoteInTexts(traces.get(key) ?? [], q.quote);
       });
       if (uncited.length || notFound.length) {
         const problems = [

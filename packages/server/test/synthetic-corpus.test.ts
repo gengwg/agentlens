@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import "./fixtures.ts";
 import { generateSyntheticCorpus } from "../src/evaluation/corpus-store.ts";
@@ -72,7 +73,7 @@ test("every decisive ablation changes content while preserving event identity an
 
 test("frozen loader rejects unexpected ablation arm keys", () => {
   const generated = generateSyntheticCorpus();
-  const directory = mkdtempSync(join("/tmp/opencode", "agentlens-extra-arm-"));
+  const directory = mkdtempSync(join(tmpdir(), "agentlens-extra-arm-"));
   writeFrozenCorpus(directory, generated);
   const manifest = structuredClone(generated.manifest);
   (manifest.scenarios[0].traces as any).unexpected = manifest.scenarios[0].traces.full;

@@ -87,6 +87,18 @@ test("exact correctness is independent of quote validity", () => {
   assert.equal(result.arms.full.quote_valid, 1);
 });
 
+test("report labels accept CRLF and trailing horizontal whitespace", () => {
+  const { manifest, traces } = fixture();
+  const value = report();
+  value.body = value.body.replace("Root cause: status-service-unreachable", "Root cause: status-service-unreachable  ")
+    .replace("Confidence: high", "Confidence: high\t")
+    .replaceAll("\n", "\r\n");
+  const result = scoreEvaluation(manifest, traces, [prediction("full", 0, value)]);
+  assert.equal(result.coverage.valid, 1);
+  assert.equal(result.arms.full.exact_code_correct, 1);
+  assert.equal(result.arms.full.exact_root_cause_correct, 1);
+});
+
 test("malformed output, unknown codes and missing pinned ids are invalid, never guessed", () => {
   const { manifest, traces } = fixture();
   const predictions = [
