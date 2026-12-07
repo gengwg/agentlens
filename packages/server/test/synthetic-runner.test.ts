@@ -149,8 +149,12 @@ test("recovery merge completes fragments without losing live evidence", () => {
   assert.equal(merged[1].id, "live-only");
 
   const richerLive = [{ id: "message-1", type: "model.message.delta", toolCalls: [{ id: "call-1", function: { name: "publish_incident_report", arguments: "longer" } }] }];
-  const shorterPersisted = [{ id: "message-1", type: "model.message", toolCalls: [{ id: "call-1", function: { name: "publish_incident_report", arguments: "x" } }] }];
+  const shorterPersisted = [{ id: "message-1", type: "model.message", toolCalls: [{ id: "call-1", function: { name: "publish_incident_report", arguments: "lon" } }] }];
   assert.equal(mergeRecoveredEvents(richerLive, shorterPersisted)[0].toolCalls[0].function.arguments, "longer");
+  assert.throws(() => mergeRecoveredEvents(
+    [{ id: "message-1", type: "model.message.delta", toolCalls: [{ id: "call-1", function: { name: "publish_incident_report", arguments: "abcd" } }] }],
+    [{ id: "message-1", type: "model.message", toolCalls: [{ id: "call-1", function: { name: "publish_incident_report", arguments: "x" } }] }],
+  ), /Divergent tool arguments/);
   assert.throws(() => mergeRecoveredEvents(
     [{ id: "message-1", type: "model.message.delta", toolCalls: [{ id: "call-1", function: { name: "publish_incident_report", arguments: "aa" } }] }],
     [{ id: "message-1", type: "model.message", toolCalls: [{ id: "call-1", function: { name: "publish_incident_report", arguments: "bb" } }] }],

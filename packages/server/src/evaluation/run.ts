@@ -217,8 +217,11 @@ async function main() {
         usage_complete: false,
       };
       const usage = { input: 0, output: 0, cache_read: 0, cache_write: 0 };
+      // TrueForge deltas and their final model.message share a message id;
+      // later records replace fragments of the same message rather than adding calls.
       const messageUsages = new Map<string, EvaluationUsage>();
       let aggregateUsage: EvaluationUsage | undefined;
+      let maxObservedCost = 0;
       let hasUsage = false;
       let sawTerminal = false;
       let sawPaused = false;
@@ -235,8 +238,9 @@ async function main() {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(new Error("investigator turn timed out")), timeout * 1000);
         const checkAllowance = () => {
-          const currentCost = Math.max(usageCost(usage, price), aggregateUsage ? usageCost(aggregateUsage, price) : 0);
-          if (currentCost > perRunAllowance + COST_EPSILON) {
+          // Intermediate totals can only ratchet upward; a transient overage cannot disappear.
+          maxObservedCost = Math.max(maxObservedCost, usageCost(usage, price), aggregateUsage ? usageCost(aggregateUsage, price) : 0);
+          if (maxObservedCost > perRunAllowance + COST_EPSILON) {
             controller.abort(new Error("per-run token allowance exceeded"));
             throw new Error("Per-run token allowance exceeded; aborting the investigator stream");
           }
@@ -263,12 +267,17 @@ async function main() {
           const input = metrics.totalInputTokens ?? metrics.total_input_tokens;
           const output = metrics.totalOutputTokens ?? metrics.total_output_tokens;
           if (input === undefined || output === undefined) throw new Error("Turn metrics are missing input/output token totals");
+          // Raw turns use snake_case, SDK turns use camelCase. Never accept an
+          // aggregate that undercounts the message-level usage already observed.
           aggregateUsage = {
             input: Number(input),
             output: Number(output),
             cache_read: Number(metrics.totalCacheReadTokens ?? metrics.total_cache_read_tokens ?? 0),
             cache_write: Number(metrics.totalCacheWriteTokens ?? metrics.total_cache_write_tokens ?? 0),
           };
+          for (const key of ["input", "output", "cache_read", "cache_write"] as const) {
+            if (aggregateUsage[key] < usage[key]) throw new Error(`Turn metrics undercount ${key} token usage`);
+          }
           hasUsage = true;
           checkAllowance();
         };
@@ -290,7 +299,12 @@ async function main() {
           const turns = await api("GET", `/sessions/${session.id}/turns`);
           if (!Array.isArray(turns.data)) throw new Error("Malformed turns response from TrueForge");
           const current = turns.data.find((turn: any) => turn.id === turnId);
-          if (!current || current.state?.status !== "paused") throw new Error("Investigator turn is not paused at approval");
+          if (!current || typeof current.state !== "object" || current.state === null || Array.isArray(current.state) || current.state.status !== "paused") {
+            throw new Error("Investigator turn is not paused at approval");
+          }
+          if (current.state.metrics && (typeof current.state.metrics !== "object" || Array.isArray(current.state.metrics))) {
+            throw new Error("Malformed turn metrics from TrueForge");
+          }
           const persisted = await api("GET", `/sessions/${session.id}/turns/${turnId}/events?order=asc`);
           if (!Array.isArray(persisted.data)) throw new Error("Malformed turn-events response from TrueForge");
           const completeEvents = persisted.data.map((event: any) => ({
@@ -334,6 +348,9 @@ async function main() {
         } finally {
           clearTimeout(timer);
         }
+        // Only the SDK's known event-validation failure is recoverable; all
+        // other stream failures propagate without accepting a partial turn.
+        if (streamFailure && (streamFailure as Error).constructor?.name !== "ParseError") throw streamFailure;
         try {
           if (sawPaused || !sawTerminal) await recoverPausedTurn();
         } catch (recoveryError) {
@@ -344,7 +361,6 @@ async function main() {
           }
           throw recoveryError;
         }
-        if (streamFailure) throw streamFailure;
         if (aggregateUsage) Object.assign(usage, aggregateUsage);
         assertCompleteTurnUsage(sawTerminal, hasUsage);
         base.usage_complete = true;

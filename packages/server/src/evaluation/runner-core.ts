@@ -115,15 +115,20 @@ function mergeToolCalls(previous: ToolCall[] | undefined, incoming: ToolCall[] |
     const incomingArgs = call.function?.arguments;
     let args = incomingArgs ?? previousArgs;
     if (typeof previousArgs === "string" && typeof incomingArgs === "string") {
-      if (previousArgs.length > incomingArgs.length) args = previousArgs;
-      else if (previousArgs.length < incomingArgs.length) args = incomingArgs;
-      else if (previousArgs !== incomingArgs) throw new Error(`Conflicting tool arguments for ${key}`);
+      if (previousArgs.length > incomingArgs.length) {
+        if (!previousArgs.startsWith(incomingArgs)) throw new Error(`Divergent tool arguments for ${key}`);
+        args = previousArgs;
+      } else if (previousArgs.length < incomingArgs.length) {
+        if (!incomingArgs.startsWith(previousArgs)) throw new Error(`Divergent tool arguments for ${key}`);
+        args = incomingArgs;
+      } else if (previousArgs !== incomingArgs) throw new Error(`Conflicting tool arguments for ${key}`);
     }
     merged.set(key, { ...prior, ...call, function: { ...prior.function, ...call.function, arguments: args } });
   }
   return [...merged.values()];
 }
 
+// Raw TrueForge event shapes vary by version; merge only these validated fields.
 export function mergeRecoveredEvents(liveEvents: any[], persistedEvents: any[]) {
   const merged = new Map<string, any>();
   for (const [source, list] of [["live", liveEvents], ["persisted", persistedEvents]] as const) {
