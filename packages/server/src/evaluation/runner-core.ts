@@ -101,7 +101,7 @@ function argumentsOf(call: ToolCall): Record<string, unknown> {
 
 export function inspectInvestigatorEvents(
   events: unknown[],
-  expected: { session_id: string; snapshot_id: string; investigation_id: string; turn_id?: string },
+  expected: { session_id: string; snapshot_id: string; investigation_id: string; turn_id: string },
 ): { report: unknown } | { error: string } {
   const reports: { id: string; arguments: Record<string, unknown> }[] = [];
   const processedCalls = new Set<string>();

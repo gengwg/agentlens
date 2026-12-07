@@ -285,10 +285,12 @@ async function main() {
           if (recovered) return;
           if (!turnId) throw new Error("Stream did not identify its turn");
           const turns = await api("GET", `/sessions/${session.id}/turns`);
-          const current = turns.data?.find((turn: any) => turn.id === turnId);
+          if (!Array.isArray(turns.data)) throw new Error("Malformed turns response from TrueForge");
+          const current = turns.data.find((turn: any) => turn.id === turnId);
           if (!current || current.state?.status !== "paused") throw new Error("Investigator turn is not paused at approval");
           const persisted = await api("GET", `/sessions/${session.id}/turns/${turnId}/events?order=asc`);
-          const completeEvents = (persisted.data ?? []).map((event: any) => ({
+          if (!Array.isArray(persisted.data)) throw new Error("Malformed turn-events response from TrueForge");
+          const completeEvents = persisted.data.map((event: any) => ({
             ...event,
             turnId: event.turnId ?? event.turn_id ?? turnId,
             toolCalls: event.toolCalls ?? event.tool_calls,
@@ -300,9 +302,21 @@ async function main() {
           // Deltas can have empty argument fragments. Persisted rows replace
           // same-id fragments without discarding live-only events.
           const merged = new Map<string, any>();
+          let collisions = 0;
           for (const [source, list] of [["live", events], ["persisted", completeEvents]] as const) {
-            for (const [index, event] of list.entries()) merged.set(event.id ?? `${source}:${index}`, event);
+            for (const [index, event] of list.entries()) {
+              const key = event.id ?? `${source}:${index}`;
+              const previous = merged.get(key);
+              if (previous) {
+                collisions++;
+                const messageTypes = new Set(["model.message", "model.message.delta"]);
+                const compatible = previous.type === event.type || (messageTypes.has(previous.type) && messageTypes.has(event.type));
+                if (!compatible) throw new Error(`Conflicting event id ${key} (${previous.type} versus ${event.type})`);
+              }
+              merged.set(key, event);
+            }
           }
+          base.recovery_collisions = collisions;
           events.splice(0, events.length, ...merged.values());
           recovered = true;
           sawPaused = true;
@@ -312,7 +326,8 @@ async function main() {
         try {
           for await (const event of stream) {
             events.push(event);
-            // Stream variants share these optional fields; each is validated before use.
+            // SDK stream variants and raw recovery shapes differ by TrueForge
+            // version; optional fields are validated at each use below.
             const message = event as any;
             if (message.type === "turn.created") turnId = message.turnId ?? message.turn_id;
             if (message.type === "model.message" || message.type === "model.message.delta") recordMessageUsage(message);
@@ -343,6 +358,7 @@ async function main() {
         if (aggregateUsage) Object.assign(usage, aggregateUsage);
         assertCompleteTurnUsage(sawTerminal, hasUsage);
         base.usage_complete = true;
+        if (!turnId) throw new Error("Investigator stream has no turn id for approval binding");
         const captured = inspectInvestigatorEvents(events, {
           session_id: scenario.session_id,
           snapshot_id: run.snapshot_id,

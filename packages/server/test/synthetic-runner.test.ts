@@ -12,6 +12,7 @@ const expected = {
   session_id: manifest.scenarios.find((scenario) => scenario.id === "tool-outage")!.session_id,
   snapshot_id: run.snapshot_id,
   investigation_id: run.investigation_id,
+  turn_id: "turn-current",
 };
 const args = {
   title: "synthetic",
@@ -68,7 +69,7 @@ test("report capture requires pinned reads and a pending approval, without retai
   const paused = events();
   const approval = paused[3].state.requiredActions[0];
   paused[3] = { type: "turn.update", state: { status: "paused" } };
-  paused.splice(3, 0, { type: "tool.approval_required", toolCalls: approval.toolCalls });
+  paused.splice(3, 0, { type: "tool.approval_required", turnId: "turn-current", toolCalls: approval.toolCalls });
   assert.deepEqual(inspectInvestigatorEvents(paused, expected), { report: args });
 
   const noApproval = events();

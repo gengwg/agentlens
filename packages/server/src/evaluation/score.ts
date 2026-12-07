@@ -39,6 +39,7 @@ export type PredictionRecord = {
   error?: string;
   usage?: { input: number; output: number; cache_read: number; cache_write: number };
   usage_complete?: boolean;
+  recovery_collisions?: number;
 };
 
 type Confidence = "high" | "medium" | "low";
