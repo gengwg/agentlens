@@ -403,6 +403,17 @@ investigator is a persisted, secret-masked snapshot, so later event updates do
 not change the evidence under analysis. Report publication is idempotent by
 investigation ID; older calls without one are deduplicated by exact content.
 
+### Synthetic investigator evaluation
+
+`packages/server/evaluation/synthetic/` freezes eight invented failure scenarios
+and 32 full/ablated traces with generator-known root causes, exact IDs and content
+hashes. The report-only harness reuses the investigator, pinned snapshots, MCP
+trace tools and approval gate; it never approves the report call. It scores exact
+code/root-cause correctness separately from quote provenance, confidence and
+execution coverage. See the evaluation README for dry-run, live-approval and
+scoring commands. Live evaluation requires a configured TrueForge investigator;
+the deterministic harness does not fabricate model results.
+
 ## Links
 
 - Build story: https://gengwg.medium.com/building-agentlens-what-trueforge-doesnt-tell-you-until-you-build-on-it-4173e6f7d6ce

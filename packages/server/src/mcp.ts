@@ -7,23 +7,16 @@ import { agentSummaries, db, sessionTrace } from "./db.js";
 import { fleetRetries } from "./retries.js";
 import { fleetSnapshots, investigationById, readSnapshot } from "./investigations.js";
 import { maskText } from "./redact-secrets.js";
+import { FAILURE_CODES } from "./failure-codes.js";
+import { evidenceTexts, MIN_EVIDENCE_QUOTE_LENGTH, normalizeEvidenceQuote, quoteInTexts } from "./trace-evidence.js";
 
-// Fixed vocabulary so reports can be compared and counted across investigations.
-export const FAILURE_CODES = {
-  "tool-error": "a tool call failed or its server was unreachable",
-  loop: "repeated the same calls without making progress",
-  stall: "long gap with no progress, or hit an iteration or time limit",
-  "wrong-premise": "acted on a false belief about its environment or task",
-  "approval-wait": "blocked waiting on a human approval",
-  "unverified-claim": "said it was done or passing without running a check that was available",
-  "model-error": "the model or provider failed (rate limit, context overflow, malformed output)",
-  other: "none of the above",
-} as const;
+export { FAILURE_CODES } from "./failure-codes.js";
+
 const codeEnum = z.enum(Object.keys(FAILURE_CODES) as [keyof typeof FAILURE_CODES]);
-
-// Quotes are copied out of JSON tool output, so compare modulo JSON escaping
-// (an escaped newline counts as a space) and runs of whitespace.
-const normalize = (s: string) => s.replace(/\\+[nrt]/g, " ").replace(/\\/g, "").replace(/\s+/g, " ").trim();
+const snapshotRequiredError = () => ({
+  isError: true,
+  content: [{ type: "text" as const, text: "A pinned snapshot_id is required for this evaluation." }],
+});
 
 // Each event of the session as normalized JSON text, from its pinned snapshot
 // when one is cited; undefined when the snapshot belongs to another session.
@@ -33,14 +26,16 @@ function traceTexts(sessionId: string, snapshotId?: string): string[] | undefine
   if (snapshotId !== undefined) {
     const pinned = readSnapshot(snapshotId);
     if (!pinned || pinned.session_id !== sessionId) return undefined;
-    return pinned.snapshot.events.map((e: any) => normalize(JSON.stringify(e.raw)));
+    return evidenceTexts(pinned.snapshot.events);
   }
   const rows = db.prepare(`SELECT raw FROM events WHERE session_id = ?`).all(sessionId) as { raw: string }[];
-  return rows.map((r) => normalize(r.raw));
+  return rows.map((r) => normalizeEvidenceQuote(r.raw));
 }
 
+export type McpOptions = { requireSnapshot?: boolean; reportOnly?: boolean };
+
 // MCP tools the investigator agent uses to inspect the fleet.
-export function buildMcp() {
+export function buildMcp(options: McpOptions = {}) {
   const mcp = new McpServer({ name: "agentlens", version: "0.1.0" });
 
   mcp.registerTool(
@@ -67,6 +62,7 @@ export function buildMcp() {
       annotations: { readOnlyHint: true },
     },
     async ({ session_id, snapshot_id }) => {
+      if (options.requireSnapshot && !snapshot_id) return snapshotRequiredError();
       const pinned = snapshot_id ? readSnapshot(snapshot_id) : undefined;
       if (snapshot_id && (!pinned || pinned.session_id !== session_id)) {
         return { isError: true, content: [{ type: "text", text: "Snapshot not found for this session." }] };
@@ -133,6 +129,7 @@ export function buildMcp() {
       annotations: { readOnlyHint: true },
     },
     async ({ session_id, snapshot_id }) => {
+      if (options.requireSnapshot && !snapshot_id) return snapshotRequiredError();
       const pinned = snapshot_id ? readSnapshot(snapshot_id) : undefined;
       if (snapshot_id && (!pinned || pinned.session_id !== session_id)) {
         return { isError: true, content: [{ type: "text", text: "Snapshot not found for this session." }] };
@@ -165,13 +162,16 @@ export function buildMcp() {
         body: z.string(),
         codes: z.array(z.object({ session_id: z.string(), code: codeEnum })).min(1),
         evidence: z
-          .array(z.object({ session_id: z.string(), quote: z.string().min(8).max(240), snapshot_id: z.string().min(1).optional() }))
+          .array(z.object({ session_id: z.string(), quote: z.string().min(MIN_EVIDENCE_QUOTE_LENGTH).max(240), snapshot_id: z.string().min(1).optional() }))
           .min(1),
         investigation_id: z.string().min(1).optional(),
       },
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
     async ({ title, body, codes, evidence, investigation_id }) => {
+      if (options.reportOnly) {
+        return { isError: true, content: [{ type: "text", text: "Report publication is disabled during synthetic evaluation." }] };
+      }
       title = maskText(title);
       body = maskText(body);
       // Codes are counted per agent through their session, so a made-up id
@@ -193,9 +193,8 @@ export function buildMcp() {
       const notFound = quotes.filter((q) => {
         const key = `${q.session_id}\0${q.snapshot_id ?? ""}`;
         if (!traces.has(key)) traces.set(key, traceTexts(q.session_id, q.snapshot_id));
-        const needle = normalize(q.quote);
         // Escapes and whitespace normalize away, and every text includes "".
-        return needle.length < 8 || !traces.get(key)?.some((s) => s.includes(needle));
+        return !quoteInTexts(traces.get(key) ?? [], q.quote);
       });
       if (uncited.length || notFound.length) {
         const problems = [
@@ -228,7 +227,7 @@ export function buildMcp() {
   return mcp;
 }
 
-export function startMcpServer(port = 8791) {
+export function startMcpServer(port = 8791, options: McpOptions = {}) {
   const maxBodyBytes = 1_000_000;
   const server = createServer(async (req, res) => {
     if (req.method !== "POST" && req.method !== "GET" && req.method !== "DELETE") {
@@ -262,7 +261,7 @@ export function startMcpServer(port = 8791) {
       return;
     }
     try {
-      await buildMcp().connect(transport);
+      await buildMcp(options).connect(transport);
       await transport.handleRequest(req, res, body);
     } catch (err) {
       console.error("mcp:", (err as Error).message);

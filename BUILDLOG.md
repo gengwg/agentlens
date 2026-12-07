@@ -904,3 +904,33 @@ Verification: 175 server tests and 6 web tests, server typecheck, and the comple
 production build pass. The end-to-end runs used a scratch database ingested from
 local transcripts and an MCP HTTP client; the investigator agent in TrueForge was
 not re-seeded or run.
+
+## 2026-12-06 - Synthetic investigator trace ablations
+
+Added a frozen eight-scenario synthetic corpus with generator-known root causes,
+existing failure codes, discovery/confirmation splits, and canonical content hashes
+for full, tool-output-redacted, timing-redacted and decisive-evidence-redacted
+traces. Pure mutation and scoring code separates exact correctness from quote
+provenance, unsupported/contradictory labels, unsafe confidence, and coverage.
+The live runner reuses pinned MCP snapshots and the investigator's approval gate,
+capturing report arguments without approving publication; it uses a separate
+synthetic database and requires explicit live/cost approval.
+
+Surprise: redacting repeated call arguments is insufficient while derived retry
+metadata still says `sameArgs: true`; the decisive loop ablation now nulls that
+field too. Review also caught diagnosis-bearing session titles and fleet/full-trace
+side channels. Model-visible IDs are now opaque, titles neutral, only the selected
+split is materialized, fleet tools are disabled, and a successful pinned trace
+read plus a real approval action are required. PR review then added JSON-only and
+expected-content guards for decisive targets, existing-database identity checks,
+and a token-priced approved cost ceiling that includes resumed runs. A second
+round made report-only a server-side write prohibition, retry targets specific,
+unscoreable pairs explicit, and budget accounting eager and usage-complete. The healthy
+control uses `other` plus `no-failure` because the existing report vocabulary has
+no `none`. Live model results remain pending plan and cost approval; no model
+result is inferred from deterministic tests.
+
+Verification: 208 server tests and 6 web tests, server typecheck, web production
+build, frozen-corpus regeneration, the 40-run dry plan, and an offline scoring CLI
+check pass. The CLI check used one labeled test prediction under `/tmp/opencode`;
+it is not saved or reported as a model result.

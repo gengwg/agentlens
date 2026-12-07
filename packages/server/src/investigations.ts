@@ -72,6 +72,10 @@ export function fleetSnapshots() {
     });
 }
 
+export function sessionInvestigationPrompt(investigationId: string, targetSessionId: string, snapshotId: string) {
+  return `Investigation ${investigationId}. Investigate session ${targetSessionId} using snapshot ${snapshotId}. Call get_session_trace with session_id and snapshot_id, then publish an incident report with investigation_id ${investigationId}.`;
+}
+
 export function prepareInvestigation(kind: InvestigationKind, targetSessionId?: string): PreparedInvestigation {
   return db.transaction(() => {
     const snapshot = kind === "session" ? ensureSnapshot(targetSessionId!) : undefined;
@@ -85,7 +89,7 @@ export function prepareInvestigation(kind: InvestigationKind, targetSessionId?: 
     db.prepare(`INSERT OR IGNORE INTO investigations (id, kind, target_session_id, revision) VALUES (?, ?, ?, ?)`)
       .run(id, kind, target || null, revision);
     const prompt = snapshot
-      ? `Investigation ${id}. Investigate session ${target} using snapshot ${snapshot.id}. Call get_session_trace with session_id and snapshot_id, then publish an incident report with investigation_id ${id}.`
+      ? sessionInvestigationPrompt(id, target, snapshot.id)
       : `Investigation ${id}. Triage the fleet: call list_problem_sessions, investigate the worst offenders in parallel with subagents using each session's snapshot_id, then produce one incident report with investigation_id ${id}.`;
     return { id: snapshot?.id ?? "", session_id: target, revision, investigation_id: id, kind, prompt };
   }).immediate();
