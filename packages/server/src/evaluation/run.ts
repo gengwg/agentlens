@@ -3,9 +3,10 @@ import { join, resolve } from "node:path";
 import { loadFrozenCorpus, readJsonFile, writeJsonFile } from "./fixture-files.js";
 import { canonicalJson, contentHash, traceHash } from "./hash.js";
 import {
-  assertCompleteTurnUsage, assertEvaluationDatabasePath, COST_EPSILON, evaluationMcpConfig, evaluationPrompt, inspectInvestigatorEvents,
+  assertCompleteTurnUsage, assertEvaluationDatabasePath, COST_EPSILON, evaluationMcpConfig, evaluationPrompt, inspectInvestigatorEvents, mergeRecoveredEvents,
   planRuns, SYNTHETIC_RUN_TOKEN_ALLOWANCE, usageCost,
 } from "./runner-core.js";
+import type { EvaluationUsage } from "./runner-core.js";
 import { scoreEvaluationWithSplits, type PredictionRecord } from "./score.js";
 
 function option(name: string): string | undefined {
@@ -216,8 +217,14 @@ async function main() {
         usage_complete: false,
       };
       const usage = { input: 0, output: 0, cache_read: 0, cache_write: 0 };
+      // TrueForge deltas and their final model.message share a message id;
+      // later records replace fragments of the same message rather than adding calls.
+      const messageUsages = new Map<string, EvaluationUsage>();
+      let aggregateUsage: EvaluationUsage | undefined;
+      let maxObservedCost = 0;
       let hasUsage = false;
-      let sawTurnDone = false;
+      let sawTerminal = false;
+      let sawPaused = false;
       // A crash after turn acceptance must leave an incomplete, resume-blocking record.
       base.usage = usage;
       writeJsonFile(path, base);
@@ -231,10 +238,48 @@ async function main() {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(new Error("investigator turn timed out")), timeout * 1000);
         const checkAllowance = () => {
-          if (usageCost(usage, price) > perRunAllowance + COST_EPSILON) {
+          // Intermediate totals can only ratchet upward; a transient overage cannot disappear.
+          maxObservedCost = Math.max(maxObservedCost, usageCost(usage, price), aggregateUsage ? usageCost(aggregateUsage, price) : 0);
+          if (maxObservedCost > perRunAllowance + COST_EPSILON) {
             controller.abort(new Error("per-run token allowance exceeded"));
             throw new Error("Per-run token allowance exceeded; aborting the investigator stream");
           }
+        };
+        const recordMessageUsage = (message: Record<string, any>) => {
+          // Deltas without usage are normal; present usage must be complete.
+          if (!message.usage) return;
+          if (!message.id || message.usage.inputTokens === undefined || message.usage.outputTokens === undefined) {
+            throw new Error("Message usage is missing an id or input/output tokens");
+          }
+          messageUsages.set(message.id, {
+            input: Number(message.usage.inputTokens),
+            output: Number(message.usage.outputTokens),
+            cache_read: Number(message.usage.cacheReadTokens ?? 0),
+            cache_write: Number(message.usage.cacheWriteTokens ?? 0),
+          });
+          for (const key of ["input", "output", "cache_read", "cache_write"] as const) {
+            usage[key] = [...messageUsages.values()].reduce((sum, current) => sum + current[key], 0);
+          }
+          hasUsage = true;
+          checkAllowance();
+        };
+        const recordTurnMetrics = (metrics: Record<string, any>) => {
+          const input = metrics.totalInputTokens ?? metrics.total_input_tokens;
+          const output = metrics.totalOutputTokens ?? metrics.total_output_tokens;
+          if (input === undefined || output === undefined) throw new Error("Turn metrics are missing input/output token totals");
+          // Raw turns use snake_case, SDK turns use camelCase. Never accept an
+          // aggregate that undercounts the message-level usage already observed.
+          aggregateUsage = {
+            input: Number(input),
+            output: Number(output),
+            cache_read: Number(metrics.totalCacheReadTokens ?? metrics.total_cache_read_tokens ?? 0),
+            cache_write: Number(metrics.totalCacheWriteTokens ?? metrics.total_cache_write_tokens ?? 0),
+          };
+          for (const key of ["input", "output", "cache_read", "cache_write"] as const) {
+            if (aggregateUsage[key] < usage[key]) throw new Error(`Turn metrics undercount ${key} token usage`);
+          }
+          hasUsage = true;
+          checkAllowance();
         };
         const stream = await client.sessions.createTurnStream(session.id, {
           input: [{ type: "user.message", content: prompt }],
@@ -244,46 +289,87 @@ async function main() {
           stream: { reconnectionEnabled: false },
         });
         const events: unknown[] = [];
+        let turnId: string | undefined;
+        let recovered = false;
+        const recoverPausedTurn = async () => {
+          if (recovered) return;
+          if (!turnId) throw new Error("Stream did not identify its turn");
+          // Raw API types are version-dependent; only the narrow fields used
+          // here are accepted, with array/status validation before merging.
+          const turns = await api("GET", `/sessions/${session.id}/turns`);
+          if (!Array.isArray(turns.data)) throw new Error("Malformed turns response from TrueForge");
+          const current = turns.data.find((turn: any) => turn.id === turnId);
+          if (!current || typeof current.state !== "object" || current.state === null || Array.isArray(current.state) || current.state.status !== "paused") {
+            throw new Error("Investigator turn is not paused at approval");
+          }
+          if (current.state.metrics && (typeof current.state.metrics !== "object" || Array.isArray(current.state.metrics))) {
+            throw new Error("Malformed turn metrics from TrueForge");
+          }
+          const persisted = await api("GET", `/sessions/${session.id}/turns/${turnId}/events?order=asc`);
+          if (!Array.isArray(persisted.data)) throw new Error("Malformed turn-events response from TrueForge");
+          const completeEvents = persisted.data.map((event: any) => ({
+            ...event,
+            turnId: event.turnId ?? event.turn_id ?? turnId,
+            toolCalls: event.toolCalls ?? event.tool_calls,
+            toolCallId: event.toolCallId ?? event.tool_call_id,
+          }));
+          if (!completeEvents.some((event: any) => event.type === "turn.update")) {
+            completeEvents.push({ type: "turn.update", state: current.state });
+          }
+          // Deltas can have empty argument fragments. Merge only content that
+          // preserves or completes the live evidence, rejecting true conflicts.
+          events.splice(0, events.length, ...mergeRecoveredEvents(events, completeEvents));
+          recovered = true;
+          sawPaused = true;
+          sawTerminal = true;
+          if (current.state.metrics) recordTurnMetrics(current.state.metrics);
+        };
+        let streamFailure: unknown;
         try {
           for await (const event of stream) {
             events.push(event);
-            // Stream variants share these optional fields; each is validated before use.
+            // SDK stream variants and raw recovery shapes differ by TrueForge
+            // version; optional fields are validated at each use below.
             const message = event as any;
-            if (message.type === "model.message") {
-              if (!message.usage || message.usage.inputTokens === undefined || message.usage.outputTokens === undefined) {
-                throw new Error("Model message is missing input/output token usage");
-              }
-              usage.input += Number(message.usage.inputTokens);
-              usage.output += Number(message.usage.outputTokens);
-              usage.cache_read += Number(message.usage.cacheReadTokens ?? 0);
-              usage.cache_write += Number(message.usage.cacheWriteTokens ?? 0);
-              hasUsage = true;
-              checkAllowance();
+            if (message.type === "turn.created") turnId = message.turnId ?? message.turn_id;
+            if (message.type === "model.message" || message.type === "model.message.delta") recordMessageUsage(message);
+            if (message.type === "turn.done") sawTerminal = true;
+            if (message.type === "turn.update" && message.state?.status === "paused") {
+              sawPaused = true;
+              sawTerminal = true;
             }
-            if (message.type === "turn.done") sawTurnDone = true;
-            if (message.type === "turn.done" && message.state?.metrics) {
-              const metrics = message.state.metrics;
-              if (metrics.totalInputTokens === undefined || metrics.totalOutputTokens === undefined) {
-                throw new Error("Turn metrics are missing input/output token totals");
-              }
-              // TrueForge's turn totals are authoritative and include any deltas.
-              usage.input = Number(metrics.totalInputTokens);
-              usage.output = Number(metrics.totalOutputTokens);
-              usage.cache_read = Number(metrics.totalCacheReadTokens ?? 0);
-              usage.cache_write = Number(metrics.totalCacheWriteTokens ?? 0);
-              hasUsage = true;
-              checkAllowance();
+            if ((message.type === "turn.done" || message.type === "turn.update") && message.state?.metrics) {
+              // Turn totals are authoritative and include all message deltas.
+              recordTurnMetrics(message.state.metrics);
             }
           }
+        } catch (error) {
+          streamFailure = error;
         } finally {
           clearTimeout(timer);
         }
-        assertCompleteTurnUsage(sawTurnDone, hasUsage);
+        // Only the SDK's known event-validation failure is recoverable; all
+        // other stream failures propagate without accepting a partial turn.
+        if (streamFailure && (streamFailure as Error).constructor?.name !== "ParseError") throw streamFailure;
+        try {
+          if (sawPaused || !sawTerminal) await recoverPausedTurn();
+        } catch (recoveryError) {
+          if (streamFailure) {
+            const recoveryText = recoveryError instanceof Error ? recoveryError.message : String(recoveryError);
+            const streamText = streamFailure instanceof Error ? streamFailure.message : String(streamFailure);
+            throw new Error(`${recoveryText}; original stream error: ${streamText}`, { cause: streamFailure });
+          }
+          throw recoveryError;
+        }
+        if (aggregateUsage) Object.assign(usage, aggregateUsage);
+        assertCompleteTurnUsage(sawTerminal, hasUsage);
         base.usage_complete = true;
+        if (!turnId) throw new Error("Investigator stream has no turn id for approval binding");
         const captured = inspectInvestigatorEvents(events, {
           session_id: scenario.session_id,
           snapshot_id: run.snapshot_id,
           investigation_id: run.investigation_id,
+          turn_id: turnId,
         });
         if ("error" in captured) {
           base.error = maskText(captured.error);

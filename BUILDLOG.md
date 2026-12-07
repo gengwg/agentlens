@@ -934,3 +934,17 @@ Verification: 208 server tests and 6 web tests, server typecheck, web production
 build, frozen-corpus regeneration, the 40-run dry plan, and an offline scoring CLI
 check pass. The CLI check used one labeled test prediction under `/tmp/opencode`;
 it is not saved or reported as a model result.
+
+## 2026-12-07 - Support paused live investigator streams
+
+Current TrueForge reports usage on `model.message.delta`, can pause at
+`turn.update`, and the pinned SDK may reject that update before yielding it. The
+runner now keeps one usage record per message id, accepts camelCase and
+snake_case turn metrics, and recovers complete persisted events through the raw
+read API. Report inspection no longer depends on empty delta argument fragments.
+Both older `turn.done` and current paused-update approval shapes remain covered.
+
+Verification: 209 server tests and 6 web tests, server typecheck, both builds,
+and diff checks pass. A 20-run discovery split completed with complete usage and
+no incident publication. Earlier failed attempts remain preserved as execution
+failures and are not treated as model correctness results.

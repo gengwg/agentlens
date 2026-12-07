@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { loadFrozenCorpus } from "../src/evaluation/fixture-files.ts";
 import {
-  assertCompleteTurnUsage, assertEvaluationDatabasePath, COST_EPSILON, evaluationMcpConfig, evaluationPrompt, inspectInvestigatorEvents,
+  assertCompleteTurnUsage, assertEvaluationDatabasePath, COST_EPSILON, evaluationMcpConfig, evaluationPrompt, inspectInvestigatorEvents, mergeRecoveredEvents,
   planRuns, SYNTHETIC_RUN_TOKEN_ALLOWANCE, usageCost,
 } from "../src/evaluation/runner-core.ts";
 
@@ -12,6 +12,7 @@ const expected = {
   session_id: manifest.scenarios.find((scenario) => scenario.id === "tool-outage")!.session_id,
   snapshot_id: run.snapshot_id,
   investigation_id: run.investigation_id,
+  turn_id: "turn-current",
 };
 const args = {
   title: "synthetic",
@@ -63,6 +64,29 @@ function errorOf(result: ReturnType<typeof inspectInvestigatorEvents>) {
 test("report capture requires pinned reads and a pending approval, without retaining transcripts", () => {
   const result = inspectInvestigatorEvents(events(), expected);
   assert.deepEqual(result, { report: args });
+  assert.deepEqual(inspectInvestigatorEvents(events(), { ...expected, turn_id: "turn-current" }), { report: args });
+
+  const paused = events();
+  const approval = paused[3].state.requiredActions[0];
+  paused[3] = { type: "turn.update", state: { status: "paused" } };
+  paused.splice(3, 0, { type: "tool.approval_required", turnId: "turn-current", toolCalls: approval.toolCalls });
+  assert.deepEqual(inspectInvestigatorEvents(paused, expected), { report: args });
+
+  const noApproval = events();
+  noApproval[3] = { type: "turn.update", state: { status: "paused" } };
+  assert.match(errorOf(inspectInvestigatorEvents(noApproval, expected)), /no bound tool\.approval_required/);
+
+  const staleApproval = structuredClone(paused);
+  staleApproval[3].turnId = "turn-current";
+  assert.deepEqual(inspectInvestigatorEvents(staleApproval, { ...expected, turn_id: "turn-current" }), { report: args });
+  staleApproval[3].turnId = "turn-other";
+  assert.match(errorOf(inspectInvestigatorEvents(staleApproval, { ...expected, turn_id: "turn-current" })), /different turn/);
+
+  const delta = events();
+  delta[0].type = "model.message.delta";
+  delta[1].type = "model.message.delta";
+  delta.splice(1, 0, { type: "model.message.delta", toolCalls: [{ id: "report-1", function: { name: "publish_incident_report", arguments: "{" } }] });
+  assert.deepEqual(inspectInvestigatorEvents(delta, expected), { report: args });
 
   const liveRead = events();
   liveRead[0].toolCalls[0].function.arguments = JSON.stringify({ session_id: expected.session_id });
@@ -103,6 +127,39 @@ test("report capture fails closed on malformed arguments and missing report call
 
   const missing = events().slice(0, 1);
   assert.match(errorOf(inspectInvestigatorEvents(missing, expected)), /expected one report/);
+
+  const idless = events();
+  delete idless[1].toolCalls[0].id;
+  assert.match(errorOf(inspectInvestigatorEvents(idless, expected)), /has no id/);
+
+  const incomplete = events();
+  incomplete[1] = { type: "model.message.delta", toolCalls: [{ id: "report-1", function: { name: "publish_incident_report", arguments: "{" } }] };
+  assert.match(errorOf(inspectInvestigatorEvents(incomplete, expected)), /incomplete tool call arguments/);
+});
+
+test("recovery merge completes fragments without losing live evidence", () => {
+  const live = [
+    { id: "message-1", type: "model.message.delta", toolCalls: [{ id: "call-1", function: { name: "publish_incident_report", arguments: "" } }] },
+    { id: "live-only", type: "tool.approval_required" },
+  ];
+  const persisted = [{ id: "message-1", type: "model.message", toolCalls: [{ id: "call-1", function: { name: "publish_incident_report", arguments: '{"ok":true}' } }] }];
+  const merged = mergeRecoveredEvents(live, persisted);
+  assert.equal(merged.length, 2);
+  assert.equal(merged[0].toolCalls[0].function.arguments, '{"ok":true}');
+  assert.equal(merged[1].id, "live-only");
+
+  const richerLive = [{ id: "message-1", type: "model.message.delta", toolCalls: [{ id: "call-1", function: { name: "publish_incident_report", arguments: "longer" } }] }];
+  const shorterPersisted = [{ id: "message-1", type: "model.message", toolCalls: [{ id: "call-1", function: { name: "publish_incident_report", arguments: "lon" } }] }];
+  assert.equal(mergeRecoveredEvents(richerLive, shorterPersisted)[0].toolCalls[0].function.arguments, "longer");
+  assert.throws(() => mergeRecoveredEvents(
+    [{ id: "message-1", type: "model.message.delta", toolCalls: [{ id: "call-1", function: { name: "publish_incident_report", arguments: "abcd" } }] }],
+    [{ id: "message-1", type: "model.message", toolCalls: [{ id: "call-1", function: { name: "publish_incident_report", arguments: "x" } }] }],
+  ), /Divergent tool arguments/);
+  assert.throws(() => mergeRecoveredEvents(
+    [{ id: "message-1", type: "model.message.delta", toolCalls: [{ id: "call-1", function: { name: "publish_incident_report", arguments: "aa" } }] }],
+    [{ id: "message-1", type: "model.message", toolCalls: [{ id: "call-1", function: { name: "publish_incident_report", arguments: "bb" } }] }],
+  ), /Conflicting tool arguments/);
+  assert.throws(() => mergeRecoveredEvents([{ id: "same", type: "turn.done" }], [{ id: "same", type: "tool.response" }]), /Conflicting event id/);
 });
 
 test("token usage pricing includes cache and rejects invalid values", () => {
