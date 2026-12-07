@@ -948,3 +948,15 @@ Verification: 209 server tests and 6 web tests, server typecheck, both builds,
 and diff checks pass. A 20-run discovery split completed with complete usage and
 no incident publication. Earlier failed attempts remain preserved as execution
 failures and are not treated as model correctness results.
+
+## 2026-12-07 - Prepare 0.15.0
+
+This release adds the frozen synthetic investigator evaluation harness and the
+live stream compatibility needed to run it against current TrueForge. It keeps
+incident investigation report-only and records sanitized predictions, paired
+scores, limitations, and token-derived cost separately from model correctness.
+
+Verification: 209 server tests and 6 web tests, server typecheck, both production
+builds, frozen corpus regeneration, and `npm pack --dry-run` pass. Npm
+authentication is not currently available (`npm whoami` returns 401), so package
+publication remains blocked until credentials are restored.
