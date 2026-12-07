@@ -70,6 +70,10 @@ test("report capture requires pinned reads and a pending approval, without retai
   paused.splice(3, 0, { type: "tool.approval_required", toolCalls: approval.toolCalls });
   assert.deepEqual(inspectInvestigatorEvents(paused, expected), { report: args });
 
+  const noApproval = events();
+  noApproval[3] = { type: "turn.update", state: { status: "paused" } };
+  assert.match(errorOf(inspectInvestigatorEvents(noApproval, expected)), /no bound tool\.approval_required/);
+
   const delta = events();
   delta[0].type = "model.message.delta";
   delta[1].type = "model.message.delta";
@@ -115,6 +119,14 @@ test("report capture fails closed on malformed arguments and missing report call
 
   const missing = events().slice(0, 1);
   assert.match(errorOf(inspectInvestigatorEvents(missing, expected)), /expected one report/);
+
+  const idless = events();
+  delete idless[1].toolCalls[0].id;
+  assert.match(errorOf(inspectInvestigatorEvents(idless, expected)), /has no id/);
+
+  const incomplete = events();
+  incomplete[1] = { type: "model.message.delta", toolCalls: [{ id: "report-1", function: { name: "publish_incident_report", arguments: "{" } }] };
+  assert.match(errorOf(inspectInvestigatorEvents(incomplete, expected)), /incomplete tool call arguments/);
 });
 
 test("token usage pricing includes cache and rejects invalid values", () => {

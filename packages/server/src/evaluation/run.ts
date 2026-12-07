@@ -291,9 +291,13 @@ async function main() {
           if (!completeEvents.some((event: any) => event.type === "turn.update")) {
             completeEvents.push({ type: "turn.update", state: current.state });
           }
-          // Deltas can have empty argument fragments; merge complete persisted
-          // events without discarding anything only the live stream delivered.
-          events.push(...completeEvents);
+          // Deltas can have empty argument fragments. Persisted rows replace
+          // same-id fragments without discarding live-only events.
+          const merged = new Map<string, any>();
+          for (const [source, list] of [["live", events], ["persisted", completeEvents]] as const) {
+            for (const [index, event] of list.entries()) merged.set(event.id ?? `${source}:${index}`, event);
+          }
+          events.splice(0, events.length, ...merged.values());
           recovered = true;
           sawPaused = true;
           sawTerminal = true;
@@ -316,10 +320,16 @@ async function main() {
               recordTurnMetrics(message.state.metrics);
             }
           }
-        } catch {
+        } catch (streamError) {
           // Any stream failure is recoverable only if the raw turn state proves
-          // it is paused at approval; otherwise recovery throws and the run fails.
-          await recoverPausedTurn();
+          // it is paused at approval. Preserve both causes when it is not.
+          try {
+            await recoverPausedTurn();
+          } catch (recoveryError) {
+            const recoveryText = recoveryError instanceof Error ? recoveryError.message : String(recoveryError);
+            const streamText = streamError instanceof Error ? streamError.message : String(streamError);
+            throw new Error(`${recoveryText}; original stream error: ${streamText}`, { cause: streamError });
+          }
         } finally {
           clearTimeout(timer);
         }

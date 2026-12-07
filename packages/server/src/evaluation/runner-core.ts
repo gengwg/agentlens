@@ -105,6 +105,7 @@ export function inspectInvestigatorEvents(
 ): { report: unknown } | { error: string } {
   const reports: { id: string; arguments: Record<string, unknown> }[] = [];
   const processedCalls = new Set<string>();
+  const incompleteCalls = new Set<string>();
   const readCalls = new Map<string, string>();
   const successfulReads = new Set<string>();
   const approvalEvents: Record<string, any>[] = [];
@@ -133,14 +134,17 @@ export function inspectInvestigatorEvents(
           return { error: `${short} is not an allowed evidence source for a targeted synthetic run` };
         }
         if (short !== "get_session_trace" && short !== "export_trace_json" && short !== "publish_incident_report") continue;
-        if (!call.id) continue;
+        if (!call.id) return { error: `${short} call has no id` };
         const key = `${call.id}\0${short}`;
         if (processedCalls.has(key)) continue;
         let args: Record<string, unknown>;
         try {
           args = argumentsOf(call);
         } catch (error) {
-          if (event.type === "model.message.delta") continue;
+          if (event.type === "model.message.delta") {
+            incompleteCalls.add(key);
+            continue;
+          }
           throw error;
         }
         processedCalls.add(key);
@@ -156,12 +160,21 @@ export function inspectInvestigatorEvents(
   } catch (error) {
     return { error: error instanceof Error ? error.message : String(error) };
   }
+  for (const key of incompleteCalls) {
+    if (!processedCalls.has(key)) return { error: `incomplete tool call arguments for ${key.split("\0")[1]}` };
+  }
   if (reports.length !== 1) return { error: `expected one report call, received ${reports.length}` };
   if (readCalls.size === 0) return { error: "report has no pinned trace read" };
   if (successfulReads.size !== readCalls.size) return { error: "a pinned trace read did not return a successful response" };
   if (!done && !paused) return { error: "investigator turn did not finish at the approval gate" };
   if (done && done.state?.status !== "done") return { error: "investigator turn is not in the done approval state" };
-  const required = done && Array.isArray(done.state.requiredActions) ? done.state.requiredActions : [];
+  const pausedRequired = paused?.state.requiredActions ?? paused?.state.required_actions;
+  if (paused && !Array.isArray(pausedRequired) && approvalEvents.length === 0) {
+    return { error: "paused turn has no bound tool.approval_required event" };
+  }
+  const required = done && Array.isArray(done.state.requiredActions)
+    ? done.state.requiredActions
+    : Array.isArray(pausedRequired) ? pausedRequired : [];
   const pending = [...approvalEvents, ...required]
     .filter((action: Record<string, any>) => action.type === "tool.approval_required")
     .flatMap((action: Record<string, any>) => Array.isArray(action.toolCalls) ? action.toolCalls : []);
