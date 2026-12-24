@@ -6,22 +6,13 @@ import { agentSummaries, db, fleetTotals, sessionCount, sessionSource, sessionSu
 import type { SessionQuery } from "./db.js";
 import { closeTurn, ensureSession, openTurn, putEvent, touch } from "./sources/emit.js";
 import { renderMetrics } from "./metrics.js";
+import { hostName, isLoopback } from "./host.js";
 import { gitlabWatcher } from "./mr-watcher.js";
 import { MrWatchConflictError } from "./gitlab-watch.js";
 import { fleetRetries } from "./retries.js";
 import { active } from "./sources/index.js";
 import { client, trueforgeOk } from "./sources/trueforge.js";
 import { launchInvestigation } from "./investigations.js";
-
-const isLoopback = (bind: string) => bind === "127.0.0.1" || bind === "localhost" || bind === "::1";
-const hostName = (host: string) => {
-  const value = host.trim().toLowerCase();
-  if (value.startsWith("[")) {
-    const end = value.indexOf("]");
-    return end < 0 ? null : value.slice(1, end);
-  }
-  return value.split(":", 1)[0] || null;
-};
 
 export function assertApiAccessConfigured() {
   const bind = process.env.AGENTLENS_HOST ?? "127.0.0.1";
@@ -50,6 +41,13 @@ const ALLOWED_ORIGINS = (process.env.AGENTLENS_CORS_ORIGIN ?? "http://localhost:
   .split(",")
   .map((o) => o.trim());
 app.use("*", cors({ origin: (o) => (ALLOWED_ORIGINS.includes(o) ? o : null) }));
+// CORS only hides the reply. A page may post any other content type here without
+// a preflight, so without this check any website could write to the store.
+app.use("*", async (c, next) => {
+  const type = c.req.header("content-type")?.split(";", 1)[0].trim().toLowerCase();
+  if (c.req.method === "POST" && type !== "application/json") return c.json({ error: "content-type must be application/json" }, 415);
+  await next();
+});
 
 app.get("/api/agents", (c) => c.json(agentSummaries()));
 app.get("/api/reports", (c) => {

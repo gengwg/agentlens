@@ -112,9 +112,10 @@ test("POST /api/mr-watches validates local registration before calling GitLab", 
 test("TrueForge-only routes refuse when TrueForge is not connected", async () => {
   seedSession("s-cc", { source: "claude-code", turns: [{ id: "t-cc", status: "running" }] });
   assert.equal((await app.request("/api/sessions/s-cc/turns/t-cc/live")).status, 404);
-  assert.equal((await app.request("/api/investigate", { method: "POST", body: "{}" })).status, 503);
+  assert.equal((await app.request("/api/investigate", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).status, 503);
   const approve = await app.request("/api/sessions/s-cc/approve", {
     method: "POST",
+    headers: { "content-type": "application/json" },
     body: JSON.stringify({ tool_call_id: "x" }),
   });
   assert.equal(approve.status, 404, "a non-TrueForge session cannot be approved");
@@ -307,4 +308,16 @@ test("GET /api/retries rolls up and defaults to 7 days", async () => {
   const bad = await app.request("/api/retries?days=abc");
   assert.equal(bad.status, 200);
   assert.deepEqual(await bad.json(), body);
+});
+
+// Browsers send text/plain, form and untyped bodies to any site without asking
+// first, so only a JSON content type shows that the page was allowed to post.
+test("a POST that is not JSON is refused, whatever the route", async () => {
+  const body = JSON.stringify({ source: "x", sessions: [{ id: "csrf-1", agent_name: "a", created_at: "2026-09-01T00:00:00Z" }] });
+  for (const path of ["/api/ingest", "/api/investigate", "/api/mr-watches", "/api/sessions/s/approve"])
+    for (const type of ["text/plain", "text/plain; application/json", "application/x-www-form-urlencoded", "multipart/form-data", undefined])
+      assert.equal((await app.request(path, { method: "POST", headers: type ? { "content-type": type } : {}, body: new TextEncoder().encode(body) })).status, 415, `${path} ${type}`);
+  assert.equal(db.prepare(`SELECT 1 FROM sessions WHERE id = 'csrf-1'`).get(), undefined);
+  const ok = await app.request("/api/ingest", { method: "POST", headers: { "content-type": "Application/JSON; charset=utf-8" }, body: JSON.stringify({ source: "x", sessions: [] }) });
+  assert.notEqual(ok.status, 415);
 });

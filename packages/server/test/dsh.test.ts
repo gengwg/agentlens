@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { zstdCompressSync } from "node:zlib";
-import { sessionSummaries, sessionTrace } from "./fixtures.ts";
+import { db, getCursor, sessionSummaries, sessionTrace, setCursor } from "./fixtures.ts";
 
 const { createDsh, decompressFrames } = await import("../src/sources/dsh.ts");
 
@@ -70,4 +70,47 @@ test("dsh: sessions, turns, tool errors, tokens and live append", async () => {
   assert.equal(s.running, 1);
   await src.poll(); // unchanged file, no-op
   assert.equal(sessionTrace("s1").events.length, 5);
+});
+
+test("dsh: cached tokens, model, error text and an abort by the user are kept", async () => {
+  const home = mkdtempSync(join(tmpdir(), "dsh-"));
+  const dir = join(home, "sessions", "-w-", "session-s2");
+  mkdirSync(dir, { recursive: true });
+  const turn = (n: number, end: unknown) => [
+    { type: "turn/start", seq: n * 10, time: T0 + n * 1000, data: { turn: n } },
+    { type: "user/message", seq: n * 10 + 1, time: T0 + n * 1000, data: { content: "go" } },
+    { type: "assistant/message", seq: n * 10 + 2, time: T0 + n * 1000 + 100, data: { usage: { inputTokens: 100, outputTokens: 5, cacheReadTokens: 900, totalTokens: 1005 },
+      message: { content: [{ type: "text", text: "ok" }], source: { kind: "model", provider: "p", model: "some-model" } } } },
+    { type: "turn/end", seq: n * 10 + 3, time: T0 + n * 1000 + 200, data: { turn: n, reason: end } },
+  ];
+  writeFileSync(join(dir, "session.jsonl.zstd"), Buffer.concat([recs[0],
+    ...turn(1, { kind: "error", error: { message: "quota exceeded", code: "PI_AI_ERROR" } }), ...turn(2, { kind: "aborted", reason: "user" })].map(frame)));
+  await createDsh(home).poll();
+  const { events, turns } = sessionTrace("s2");
+  const { usage, model } = events.find((e) => e.type === "model.message")!.raw;
+  assert.deepEqual(usage, { inputTokens: 100, outputTokens: 5, cacheReadTokens: 900 });
+  assert.equal(model, "some-model");
+  assert.deepEqual(turns.map((t: any) => [t.status, t.error]), [["error", "quota exceeded"], ["cancelled", null]]);
+});
+
+test("dsh: sessions read by an older version are read again, once", async () => {
+  const home = mkdtempSync(join(tmpdir(), "dsh-"));
+  const dir = join(home, "sessions", "-w-", "session-s3");
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, "session.jsonl.zstd");
+  const records = structuredClone(recs.slice(0, 8)) as any[];
+  records[3].data.usage.cacheReadTokens = 900;
+  writeFileSync(path, Buffer.concat(records.map(frame)));
+  await createDsh(home).poll();
+  const cursor = getCursor<any>("dsh", path);
+  db.prepare(`UPDATE events SET raw = json_remove(raw, '$.usage.cacheReadTokens') WHERE session_id = 's3'`).run();
+  setCursor("dsh", path, { ...cursor, format: undefined });
+
+  await createDsh(home).poll();
+  const trace = sessionTrace("s3");
+  assert.equal(trace.events.length, 4, "no event is stored twice");
+  assert.equal(trace.events.find((e) => e.type === "model.message")!.raw.usage.cacheReadTokens, 900);
+  const { seq } = db.prepare(`SELECT MAX(seq) AS seq FROM events WHERE session_id = 's3'`).get() as { seq: number };
+  await createDsh(home).poll();
+  assert.deepEqual(db.prepare(`SELECT MAX(seq) AS seq FROM events WHERE session_id = 's3'`).get(), { seq });
 });
