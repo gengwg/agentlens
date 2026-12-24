@@ -34,13 +34,16 @@ function walk(change?: (table: string, column: string, id: number, text: string)
   const counts: Change = { events: 0, titles: 0, errors: 0, snapshots: 0, cursors: 0, reports: 0, watches: 0 };
   for (const [name, table, column, mask] of COLUMNS) {
     const rows = db.prepare(`SELECT rowid AS id, ${column} AS text FROM ${table} WHERE ${column} IS NOT NULL`);
-    // Reading row by row keeps a scan small; a change needs the rows up front.
-    for (const { id, text } of (change ? rows.all() : rows.iterate()) as Iterable<{ id: number; text: string }>) {
+    // Keep only what changes: the store can be larger than memory, and SQLite
+    // cannot write while it is still reading.
+    const changed: [number, string][] = [];
+    for (const { id, text } of rows.iterate() as Iterable<{ id: number; text: string }>) {
       const masked = mask(text);
       if (masked === text) continue;
       counts[name]++;
-      change?.(table, column, id, masked);
+      if (change) changed.push([id, masked]);
     }
+    for (const [id, masked] of changed) change!(table, column, id, masked);
   }
   return counts;
 }

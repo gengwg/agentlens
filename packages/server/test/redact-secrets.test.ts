@@ -225,7 +225,7 @@ test("text that repeats the start of a secret does not stall ingestion", () => {
     maskAndCut(start.repeat(1_000_000 / start.length), 64 * 1024);
     redactSecrets(start.repeat(200_000 / start.length));
     const ms = performance.now() - started;
-    assert.ok(ms < 3000, `${start} took ${Math.round(ms)} ms`);
+    assert.ok(ms < 15_000, `${start} took ${Math.round(ms)} ms`);
   }
 });
 

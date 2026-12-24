@@ -73,8 +73,15 @@ export function redactSecrets(text: string): string {
 
 // The patterns read JSON, where a backslash is an escape. In plain text it is
 // itself, so encode the text first; masks leave valid JSON.
-export const redactText = (text: string): string =>
-  HINTS.test(text) ? JSON.parse(redactSecrets(JSON.stringify(text))) : text;
+export function redactText(text: string): string {
+  if (!HINTS.test(text)) return text;
+  try {
+    return JSON.parse(redactSecrets(JSON.stringify(text)));
+  } catch {
+    // Not known to happen, but a mask must never stop a write.
+    return redactSecrets(text);
+  }
+}
 
 // For the text columns outside events.raw: session titles and turn errors.
 export function maskText<T extends string | null | undefined>(text: T): T {
