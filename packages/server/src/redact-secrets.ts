@@ -18,6 +18,10 @@
 
 type Pattern = { id: string; re: RegExp };
 
+// Part of a URL in JSON text. It may hold a backslash (`CORP\\root`), but not the
+// ones that escape a quote, nor a newline or tab (an odd number, then n, r or t).
+const URL_PART = String.raw`(?:[^\s'"\\]|(?:\\\\)*\\(?![\\"'nrt]|$)|(?:\\\\)+(?![\\"']|$))`;
+
 // The two open-ended patterns have a length limit, so text that repeats the start
 // of one is not scanned to its end each time.
 const PATTERNS: Pattern[] = [
@@ -35,7 +39,7 @@ const PATTERNS: Pattern[] = [
   { id: "openai-svcacct-key", re: /\bsk-svcacct-[a-zA-Z0-9_-]{40,}/g },
   { id: "gcp-api-key", re: /\bAIza[A-Za-z0-9_-]{35}/g },
   { id: "private-key", re: /-----BEGIN[A-Z ]*PRIVATE KEY-----[^"]{0,20000}?-----END[A-Z ]*PRIVATE KEY-----/g },
-  { id: "connection-string", re: /(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?):\/\/(?:[^\s'"\\]|\\+(?![\\"'nrt])){1,2000}?@(?:[^\s'"\\]|\\+(?![\\"'nrt]|$))+/g },
+  { id: "connection-string", re: new RegExp(String.raw`(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?):\/\/${URL_PART}{1,8000}?@${URL_PART}+`, "g") },
   { id: "bearer-token", re: /[Bb]earer[ \t\n\f\r\xa0]+[A-Za-z0-9_.\-~+/]{20,}={0,3}/g },
   { id: "slack-token", re: /\bxox[bporas]-[A-Za-z0-9-]{10,}/g },
   { id: "stripe-key", re: /\b[sr]k_(?:live|test)_[A-Za-z0-9]{20,}/g },
@@ -48,7 +52,7 @@ const PATTERNS: Pattern[] = [
 // The text is usually JSON, where a newline before a token is the two characters
 // `\\n`: the letter touches the token and `\\b` sees no boundary. The same goes for
 // a colour code (`\\u001b[32m`) and a percent-escape (`%3D`).
-const START = String.raw`(?:\b|(?<=\\[bfnrt]|\\u[0-9a-fA-F]{4}|\[[0-9;]*m|%[0-9A-Fa-f]{2}))`;
+const START = String.raw`(?:\b|(?<=\\[bfnrt]|\\u[0-9a-fA-F]{4}|\[[0-9;]*m|%[0-9A-Fa-f]{2}))(?<!(?<!\\)(?:\\\\)*\\)`;
 for (const p of PATTERNS) p.re = new RegExp(p.re.source.replace(/^\\b/, () => START), "g");
 
 // Cheap gate: nothing in the table can match without one of these fragments,
@@ -64,14 +68,24 @@ export function redactSecrets(text: string): string {
   return out;
 }
 
+// The patterns read JSON, where a backslash is an escape. In plain text it is
+// itself, so encode the text first; masks leave valid JSON.
+export const redactText = (text: string): string =>
+  HINTS.test(text) ? JSON.parse(redactSecrets(JSON.stringify(text))) : text;
+
 // For the text columns outside events.raw: session titles and turn errors.
 export function maskText<T extends string | null | undefined>(text: T): T {
-  return (text && redactionEnabled() ? (redactSecrets(text) as T) : text);
+  return text && redactionEnabled() ? (redactText(text) as T) : text;
 }
 
-// Mask first: a secret cut short no longer matches its pattern. The slack holds
-// any secret that starts before the cut, without scanning megabytes of output.
-export const maskAndCut = (text: string, max: number): string => maskText(text.slice(0, max + 64 * 1024)).slice(0, max);
+// Mask first: a secret cut short no longer matches its pattern. Reads only as
+// much as it takes to have any secret that starts before the cut in full.
+export function maskAndCut(text: string, max: number): string {
+  for (let take = max + 64 * 1024; ; take *= 4) {
+    const masked = maskText(text.slice(0, take));
+    if (take >= text.length || masked.length >= max + 32 * 1024) return masked.slice(0, max);
+  }
+}
 
 // Events and cursors are stored as JSON, often with more JSON inside. Masks
 // need no JSON escaping, private-key bodies stop at quotes, and connection

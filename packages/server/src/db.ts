@@ -119,16 +119,14 @@ for (const sql of [
 
 // Up to 0.15.0 a masked connection string took the backslash of a closing \\"
 // with it, and one row of invalid JSON fails every query that reads raw. Put
-// the backslashes back, once per store.
-if ((db.pragma("user_version", { simple: true }) as number) < 1) {
-  db.transaction(() => {
-    const broken = `LIKE '%[REDACTED:connection-string]%' AND NOT json_valid`;
-    for (const { id, raw } of db.prepare(`SELECT id, raw FROM events WHERE raw ${broken}(raw)`).all() as { id: string; raw: string }[])
-      db.prepare(`UPDATE events SET raw = ? WHERE id = ?`).run(repairMaskedJson(raw), id);
-    for (const { id, snapshot } of db.prepare(`SELECT id, snapshot FROM investigation_snapshots WHERE snapshot ${broken}(snapshot)`).all() as { id: string; snapshot: string }[])
-      db.prepare(`UPDATE investigation_snapshots SET snapshot = ? WHERE id = ?`).run(repairMaskedJson(snapshot), id);
-    db.pragma("user_version = 1");
-  })();
+// the backslashes back. Checked on every start, since an older version may have
+// written to the store in between.
+for (const [table, column] of [["events", "raw"], ["investigation_snapshots", "snapshot"]]) {
+  const broken = db
+    .prepare(`SELECT id, ${column} AS json FROM ${table} WHERE ${column} LIKE '%[REDACTED:connection-string]%' AND NOT json_valid(${column})`)
+    .all() as { id: string; json: string }[];
+  const fix = db.prepare(`UPDATE ${table} SET ${column} = ? WHERE id = ? AND ${column} = ?`);
+  for (const { id, json } of broken) fix.run(repairMaskedJson(json), id, json);
 }
 
 // `seq` is bumped on every event write, insert or update, so a shipper can ask

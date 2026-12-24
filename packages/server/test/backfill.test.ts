@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -45,8 +45,8 @@ test("history written before masking is found and masked, once", () => {
 
   // Idempotent: a second pass finds nothing, which is what makes it safe to run
   // over every row rather than tracking which are old.
-  assert.deepEqual(scan(), { events: 0, titles: 0, errors: 0, snapshots: 0, cursors: 0 });
-  assert.deepEqual(apply(), { events: 0, titles: 0, errors: 0, snapshots: 0, cursors: 0 });
+  assert.deepEqual(scan(), { events: 0, titles: 0, errors: 0, snapshots: 0, cursors: 0, reports: 0, watches: 0 });
+  assert.deepEqual(apply(), { events: 0, titles: 0, errors: 0, snapshots: 0, cursors: 0, reports: 0, watches: 0 });
 });
 
 test("the pass leaves the shipping cursor alone", () => {
@@ -91,15 +91,45 @@ test("--apply leaves no copy in the store's files and backs up everything a runn
     for (let i = 0; i < 200; i++) add.run(`e${i}`, JSON.stringify({ content: `${i} ${key} ${"x".repeat(i * 20)}` }));
     server.prepare(`INSERT INTO cursors (source, key, state) VALUES ('claude-code', 'k', ?)`).run(JSON.stringify({ first_prompt: key }));
 
+    server.prepare(`INSERT INTO reports (title, body) VALUES (?, ?)`).run(`about ${key}`, "used postgresql://u:hunter2@h/db");
+    server.prepare(`INSERT INTO mr_watches (project, mr_iid, head_sha, session_id, state, detail, created_at, last_checked_at) VALUES ('g/p', 1, 'abc', 's', 'done', ?, '2026-09-01', '2026-09-01')`).run(`failed: ${key}`);
+    chmodSync(path, 0o600);
+    writeFileSync(`${path}-bak-before-redact.partial`, "left by a run that ran out of disk space");
+
     assert.match(run("src/index.ts", "redact-history", "--apply"), /masked 200 events/);
 
     const files = readdirSync(dir).filter((f) => !f.includes("bak"));
-    for (const f of files) assert.ok(!readFileSync(join(dir, f)).includes(key), `${f} still holds the key`);
+    for (const f of files) assert.ok(!readFileSync(join(dir, f)).includes(key) && !readFileSync(join(dir, f)).includes("hunter2"), `${f} still holds a secret`);
+    assert.equal(statSync(join(dir, "store.db-bak-before-redact")).mode & 0o777, 0o600);
     const backup = new Database(join(dir, "store.db-bak-before-redact"), { readonly: true });
     assert.equal((backup.prepare(`SELECT COUNT(*) AS n FROM events`).get() as { n: number }).n, 200);
     backup.close();
   } finally {
     server?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("--apply says so when another process keeps the old text in the files", () => {
+  const dir = mkdtempSync(join(tmpdir(), "agentlens-backfill-"));
+  const path = join(dir, "store.db");
+  const env = { ...process.env, AGENTLENS_DB: path };
+  const run = (...args: string[]) => spawnSync(process.execPath, ["--import", "tsx", ...args], { env, encoding: "utf8" });
+  let reader: Database.Database | undefined;
+  try {
+    run("-e", `await import("./src/db.ts")`);
+    reader = new Database(path);
+    reader.prepare(`INSERT INTO events (id, session_id, turn_id, type, raw, seq) VALUES ('e', 's', 't', 'x', ?, 1)`).run(JSON.stringify({ content: key }));
+    reader.exec("BEGIN"); // a long read keeps the write-ahead log from being emptied
+    reader.prepare("SELECT COUNT(*) FROM events").get();
+    const { status, stderr } = run("src/index.ts", "redact-history", "--apply");
+    assert.equal(status, 1);
+    assert.match(stderr, /stop the server and run this again/);
+    reader.exec("COMMIT");
+    assert.equal(run("src/index.ts", "redact-history", "--apply").status, 0);
+    for (const f of readdirSync(dir).filter((f) => !f.includes("bak"))) assert.ok(!readFileSync(join(dir, f)).includes(key), f);
+  } finally {
+    reader?.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

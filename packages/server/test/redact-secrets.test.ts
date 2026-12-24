@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { db, insertEvent, seedSession, sessionTrace, upsertEvent } from "./fixtures.ts";
 
-const { redactSecrets, maskAndCut } = await import("../src/redact-secrets.ts");
+const { redactSecrets, maskAndCut, maskText } = await import("../src/redact-secrets.ts");
 const { upsertSession, upsertTurn } = await import("../src/db.ts");
 const { renameSession } = await import("../src/sources/emit.ts");
 
@@ -242,4 +242,27 @@ test("masking JSON always leaves JSON, at any depth", () => {
       json = JSON.stringify({ nested: json });
     }
   }
+});
+
+test("a backslash or a long password does not end a connection string early", () => {
+  const long = "p".repeat(5000);
+  for (const url of ["mysql://CORP\\root:hunter2pw@db.example/app", "postgres://app:pa\\new-secret@db/app", "postgres://u:p@h/db?password=x\\next-secret", `postgres://u:${long}@h/db`]) {
+    assert.equal(maskText(`see ${url} now`), "see [REDACTED:connection-string] now", url.slice(0, 60));
+    for (const json of [JSON.stringify({ a: `see ${url} now` }), JSON.stringify({ b: JSON.stringify({ a: `see ${url} now` }) })]) {
+      const masked = redactSecrets(json);
+      assert.ok(!/hunter2pw|new-secret|next-secret|pppp/.test(masked), masked.slice(0, 200));
+      JSON.parse(masked);
+    }
+  }
+  assert.equal(maskText("postgres://u:p@h/db\nnext line"), "[REDACTED:connection-string]\nnext line");
+});
+
+test("the letter of an escape is not the start of a token", () => {
+  const json = JSON.stringify({ a: "x\npm_" + "a1B2".repeat(9) });
+  assert.equal(redactSecrets(json), json);
+});
+
+test("an output full of keys leaves no partial key at the cut", () => {
+  const pem = "-----BEGIN PRIVATE KEY-----\n" + "MIIEabcd".repeat(200) + "\n-----END PRIVATE KEY-----\n";
+  for (const count of [30, 60, 100, 400]) assert.ok(!maskAndCut(pem.repeat(count), 64 * 1024).includes("MIIE"), `${count} keys`);
 });
