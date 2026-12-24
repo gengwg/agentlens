@@ -2,6 +2,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { db, getCursor, setCursor } from "../db.js";
 import { closeTurn, ensureSession, iso, openTurn, putEvent, textOf, touch } from "./emit.js";
+import { maskAndCut } from "../redact-secrets.js";
 import type { Source } from "./types.js";
 
 // Cursor Agent CLI writes ~/.cursor/projects/<encoded-cwd>/agent-transcripts/<chat>/<chat>.jsonl:
@@ -21,7 +22,7 @@ export function ingestTranscript(chatId: string, lines: any[], meta: Meta) {
   const at = (i: number) => iso(t0 + ((t1 - t0) * i) / Math.max(lines.length - 1, 1));
   const firstUser = lines.find((l) => l.role === "user");
   ensureSession({ id: chatId, source: SOURCE, cwd: meta.cwd, agent_name: meta.cwd ? basename(meta.cwd) : SOURCE,
-    title: meta.title ?? (firstUser ? textOf(firstUser.message?.content).slice(0, 80) : null), created_at: iso(t0), updated_at: iso(t1) });
+    title: meta.title ?? (firstUser ? maskAndCut(textOf(firstUser.message?.content), 80) : null), created_at: iso(t0), updated_at: iso(t1) });
   let turn: string | undefined;
   lines.forEach((l, i) => {
     if (l.role === "user") {

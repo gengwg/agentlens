@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { db, insertEvent, seedSession, sessionTrace, upsertEvent } from "./fixtures.ts";
 
-const { redactSecrets } = await import("../src/redact-secrets.ts");
+const { redactSecrets, maskAndCut, maskText } = await import("../src/redact-secrets.ts");
 const { upsertSession, upsertTurn } = await import("../src/db.ts");
 const { renameSession } = await import("../src/sources/emit.ts");
 
@@ -165,4 +165,108 @@ test("a harness that renames a session cannot smuggle a secret past the mask", (
   const row = db.prepare(`SELECT title FROM sessions WHERE id = ?`).get("r-rename") as { title: string };
   assert.ok(!row.title.includes(fake.awsKey));
   assert.ok(row.title.includes("[REDACTED:aws-access-token]") && row.title.includes("in staging"));
+});
+
+// One example per pattern, with the character that ends it up to the caller.
+const samples: Record<string, string> = {
+  "github-pat": fake.githubPat,
+  "aws-access-token": fake.awsKey,
+  "openai-project-key": fake.openaiProject,
+  "twilio-api-key": "SK" + "0123456789abcdef".repeat(2),
+  "slack-token": "xoxb-" + "1234567890-abcdef",
+  "npm-token": "npm_" + "a1B2".repeat(9),
+  "bearer-token": "Bearer " + "abcdefghijklmnopqrstuvwxyz",
+  "connection-string": "postgres://user:" + "pw@db/app",
+};
+
+test("masking never breaks the JSON around a secret, however deeply it is quoted", () => {
+  for (const [id, secret] of Object.entries(samples)) {
+    for (const text of [`X="${secret}" npm test`, `X='${secret}'`, `a\n${secret}\nb`, `C:\\${secret}\\`, secret]) {
+      // Tool arguments are JSON inside JSON, and a quoted transcript goes deeper.
+      let raw = JSON.stringify({ content: text, sibling: "kept" });
+      for (let depth = 1; depth <= 3; depth++) {
+        const out = redactSecrets(raw);
+        let value: unknown = out;
+        for (let i = 0; i < depth; i++) value = i === 0 ? JSON.parse(value as string) : JSON.parse((value as { args: string }).args);
+        assert.equal((value as { sibling: string }).sibling, "kept", `${id} at depth ${depth}`);
+        assert.ok(!out.includes(secret), `${id} at depth ${depth} in ${JSON.stringify(text)}`);
+        raw = JSON.stringify({ args: raw });
+      }
+    }
+  }
+});
+
+test("a token is masked right after an escape, a colour code or a percent-escape", () => {
+  for (const [id, secret] of Object.entries(samples)) {
+    for (const before of ["\n", "\t", "\r\n", "\u001b[32m", "\u001b[1;31m", "token%3D"]) {
+      const raw = JSON.stringify({ content: before + secret });
+      assert.ok(redactSecrets(raw).includes(`[REDACTED:${id}]`), `${id} after ${JSON.stringify(before)}`);
+    }
+  }
+});
+
+test("connection strings are masked for every scheme and with an escaped password", () => {
+  for (const scheme of ["postgres", "postgresql", "mysql", "mongodb", "mongodb+srv", "redis", "rediss", "amqp", "amqps"]) {
+    assert.equal(redactSecrets(`${scheme}://u:` + "pw@h/db"), "[REDACTED:connection-string]", scheme);
+  }
+  const raw = JSON.stringify({ content: "postgres://u:" + "p\\w@h/db end" });
+  assert.equal(JSON.parse(redactSecrets(raw)).content, "[REDACTED:connection-string] end");
+});
+
+test("a secret cut short by a length limit is still masked", () => {
+  const key = "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij";
+  assert.equal(maskAndCut("x".repeat(60) + " " + key, 80), "x".repeat(60) + " [REDACTED:github-pa");
+  assert.equal(maskAndCut("short", 80), "short");
+});
+
+test("text that repeats the start of a secret does not stall ingestion", () => {
+  for (const start of ["postgres://", "postgres://a:", "-----BEGIN PRIVATE KEY-----", "Bearer "]) {
+    const started = performance.now();
+    maskAndCut(start.repeat(1_000_000 / start.length), 64 * 1024);
+    redactSecrets(start.repeat(200_000 / start.length));
+    const ms = performance.now() - started;
+    assert.ok(ms < 15_000, `${start} took ${Math.round(ms)} ms`);
+  }
+});
+
+test("masking JSON always leaves JSON, at any depth", () => {
+  const pieces = ["postgres://u:p@h/db", "redis://:p\\w@h/0", 'mysql://u:p"q@h/d', "-----BEGIN PRIVATE KEY-----\nab\"c\\\n-----END PRIVATE KEY-----",
+    '"', "'", "\\", "\\\"", "\n", " ", "@", "\u001b[31m", "}", "\u0000"];
+  for (const a of pieces) for (const b of pieces) for (const c of pieces) {
+    const inner = { text: a + b + c, tail: "kept" };
+    let json = JSON.stringify(inner);
+    for (let depth = 0; depth < 3; depth++) {
+      let value = JSON.parse(redactSecrets(json));
+      while (value.nested) value = JSON.parse(value.nested);
+      assert.equal(value.tail, "kept", JSON.stringify(inner.text));
+      json = JSON.stringify({ nested: json });
+    }
+  }
+});
+
+test("a backslash or a long password does not end a connection string early", () => {
+  const long = "p".repeat(5000);
+  for (const url of ["mysql://CORP\\root:hunter2pw@db.example/app", "postgres://app:pa\\new-secret@db/app", "postgres://u:p@h/db?password=x\\next-secret", `postgres://u:${long}@h/db`]) {
+    assert.equal(maskText(`see ${url} now`), "see [REDACTED:connection-string] now", url.slice(0, 60));
+    for (const json of [JSON.stringify({ a: `see ${url} now` }), JSON.stringify({ b: JSON.stringify({ a: `see ${url} now` }) })]) {
+      const masked = redactSecrets(json);
+      assert.ok(!/hunter2pw|new-secret|next-secret|pppp/.test(masked), masked.slice(0, 200));
+      JSON.parse(masked);
+    }
+  }
+  assert.equal(maskText("postgres://u:p@h/db\nnext line"), "[REDACTED:connection-string]\nnext line");
+});
+
+test("the letter of an escape is not the start of a token", () => {
+  // In JSON these are \\npm_, \\bearer and \\rediss://, though the text has a newline, backspace or return.
+  for (const text of ["x\npm_" + "a1B2".repeat(9), "x\bearer " + "a1B2".repeat(9), "x\rediss://u:p@h/0", "x\redis://u:p@h/0", "x\fglsa_" + "a1B2".repeat(9)]) {
+    for (const json of [JSON.stringify({ a: text }), JSON.stringify({ a: [text, `"${text}"`] })])
+      assert.equal(typeof JSON.parse(redactSecrets(json)), "object", json);
+    assert.equal(typeof maskText(text), "string");
+  }
+});
+
+test("an output full of keys leaves no partial key at the cut", () => {
+  const pem = "-----BEGIN PRIVATE KEY-----\n" + "MIIEabcd".repeat(200) + "\n-----END PRIVATE KEY-----\n";
+  for (const count of [30, 60, 100, 400]) assert.ok(!maskAndCut(pem.repeat(count), 64 * 1024).includes("MIIE"), `${count} keys`);
 });

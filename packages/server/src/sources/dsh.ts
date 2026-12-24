@@ -2,7 +2,8 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
 import { db, getCursor, setCursor } from "../db.js";
-import { MAX_TOOL_OUTPUT, closeTurn, ensureSession, iso, openTurn, putEvent, renameSession, textOf, touch } from "./emit.js";
+import { closeTurn, ensureSession, iso, openTurn, putEvent, renameSession, textOf, toolOutput, touch } from "./emit.js";
+import { maskAndCut } from "../redact-secrets.js";
 import type { Source } from "./types.js";
 
 // dsh writes ~/.dsh/sessions/<encoded-cwd>/session-<id>/session.jsonl.zstd:
@@ -60,7 +61,7 @@ export function ingestRecords(sessionId: string, records: any[], state: FileStat
           source: SOURCE,
           cwd: state.cwd,
           agent_name: state.cwd ? basename(state.cwd) : SOURCE,
-          title: textOf(d.content).slice(0, 80),
+          title: maskAndCut(textOf(d.content), 80),
           created_at: state.created_at ?? at ?? iso(Date.now()),
         });
         putEvent({ id: eid(r.seq), session_id: sessionId, turn_id: state.turn_id, type: "turn.created", created_at: at,
@@ -84,7 +85,7 @@ export function ingestRecords(sessionId: string, records: any[], state: FileStat
         const blocks: any[] = d.message?.content ?? [];
         blocks.filter((b) => b.type === "tool-result").forEach((b, i) =>
           putEvent({ id: eid(i ? `${r.seq}:${i}` : r.seq), session_id: sessionId, turn_id: state.turn_id!, type: "tool.response", created_at: at,
-            raw: { content: textOf(b.content).slice(0, MAX_TOOL_OUTPUT), toolCallId: b.toolCallId, error: b.isError === true } }));
+            raw: { content: toolOutput(textOf(b.content)), toolCallId: b.toolCallId, error: b.isError === true } }));
         break;
       }
       case "turn/end": {

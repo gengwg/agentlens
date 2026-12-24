@@ -1,7 +1,8 @@
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { db, getCursor, setCursor } from "../db.js";
-import { MAX_TOOL_OUTPUT, closeTurn, ensureSession, openTurn, putEvent, textOf, touch, usageOf } from "./emit.js";
+import { closeTurn, ensureSession, openTurn, putEvent, textOf, toolOutput, touch, usageOf } from "./emit.js";
+import { maskAndCut } from "../redact-secrets.js";
 import type { Source } from "./types.js";
 
 // Roo Code and Cline (VS Code extensions). Each task lives in
@@ -35,7 +36,7 @@ export function ingestTask(source: string, taskId: string, api: ApiMsg[], ui: Ui
   const first = api.find((m) => m.role === "user");
   const firstText = first ? stripTags(textOf(first.content)) : "";
   const home = workspace ?? cwd;
-  ensureSession({ id: sid, source, cwd: home, agent_name: home ? basename(home) : source, title: firstText.slice(0, 80) || null, created_at: at(api[0], 0) });
+  ensureSession({ id: sid, source, cwd: home, agent_name: home ? basename(home) : source, title: maskAndCut(firstText, 80) || null, created_at: at(api[0], 0) });
   let turn: string | undefined;
   let n = 0;
   let assistantIdx = 0;
@@ -56,17 +57,17 @@ export function ingestTask(source: string, taskId: string, api: ApiMsg[], ui: Ui
         closed = false;
         openTurn(turn, sid, time);
         putEvent({ id: eid(), session_id: sid, turn_id: turn, type: "turn.created", created_at: time,
-          raw: { input: [{ type: "user.message", content: stripTags(prompt).slice(0, 4000) }] } });
+          raw: { input: [{ type: "user.message", content: maskAndCut(stripTags(prompt), 4000) }] } });
       }
       if (!turn) return;
       for (const b of blocks) {
         if (b.type === "tool_result") {
           putEvent({ id: eid(), session_id: sid, turn_id: turn, type: "tool.response", created_at: time,
-            raw: { content: textOf(b.content).slice(0, MAX_TOOL_OUTPUT), toolCallId: b.tool_use_id, error: b.is_error === true } });
+            raw: { content: toolOutput(textOf(b.content)), toolCallId: b.tool_use_id, error: b.is_error === true } });
         } else if (b.type === "text" && b.text && !isPrompt(b.text) && /^\[[^\]]+\] Result:/.test(b.text)) {
           // XML-protocol tool results arrive as text: "[read_file for 'x'] Result: ..."
           putEvent({ id: eid(), session_id: sid, turn_id: turn, type: "tool.response", created_at: time,
-            raw: { content: stripTags(b.text).slice(0, MAX_TOOL_OUTPUT), error: /^\[[^\]]+\] Result:\s*(Error|The tool execution failed)/i.test(b.text) } });
+            raw: { content: toolOutput(stripTags(b.text)), error: /^\[[^\]]+\] Result:\s*(Error|The tool execution failed)/i.test(b.text) } });
         }
       }
       return;
@@ -84,7 +85,7 @@ export function ingestTask(source: string, taskId: string, api: ApiMsg[], ui: Ui
     putEvent({ id: eid(), session_id: sid, turn_id: turn, type: "model.message", created_at: time,
       raw: {
         content: xml ? text.slice(0, text.indexOf(`<${xml[1]}>`)).trim() : text,
-        toolCalls: xml ? [{ id: `xml-${n}`, function: { name: xml[1], arguments: text.slice(text.indexOf(`<${xml[1]}>`)).slice(0, 400) } }] : toolCalls,
+        toolCalls: xml ? [{ id: `xml-${n}`, function: { name: xml[1], arguments: maskAndCut(text.slice(text.indexOf(`<${xml[1]}>`)), 400) } }] : toolCalls,
         usage: u ? usageOf({ input: u.tokensIn, output: u.tokensOut, cacheRead: u.cacheReads, cacheWrite: u.cacheWrites }) : undefined,
         cost: u?.cost,
       } });

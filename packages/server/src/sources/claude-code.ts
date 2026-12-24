@@ -2,8 +2,8 @@ import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, rea
 import { userInfo } from "node:os";
 import { basename, join } from "node:path";
 import { db, getCursor, insertEvent, setCursor, turnAt, upsertSession, upsertTurn } from "../db.js";
-import { maskText } from "../redact-secrets.js";
-import { renameSession, textOf, usageOf } from "./emit.js";
+import { maskAndCut } from "../redact-secrets.js";
+import { renameSession, textOf, toolOutput, usageOf } from "./emit.js";
 import type { Source } from "./types.js";
 
 // Claude Code writes ~/.claude/projects/<encoded-cwd>/<session>.jsonl, one JSON
@@ -12,7 +12,6 @@ import type { Source } from "./types.js";
 // event vocabulary TrueForge produces so the store and UI need no changes.
 
 const SOURCE = "claude-code";
-const MAX_TOOL_OUTPUT = 64 * 1024;
 
 export type FileState = {
   offset: number;
@@ -76,9 +75,9 @@ const turnStatus = db.prepare(`SELECT status FROM turns WHERE id = ?`);
 // Slash commands arrive as XML-ish blocks; show "/name args" instead.
 const titleOf = (text: string): string => {
   const m = text.match(/^<command-name>([^<]*)<\/command-name>/);
-  if (!m) return text.slice(0, 80);
+  if (!m) return maskAndCut(text, 80);
   const args = text.match(/<command-args>([^<]*)<\/command-args>/)?.[1].trim();
-  return `${m[1].trim()}${args ? ` ${args}` : ""}`.slice(0, 80);
+  return maskAndCut(`${m[1].trim()}${args ? ` ${args}` : ""}`, 80);
 };
 
 const isPrompt = (r: any) => r.type === "user" && !r.isCompactSummary && !r.isSidechain && !hasToolResult(r);
@@ -202,7 +201,7 @@ export function ingestRecords(ctx: Ctx, records: any[], state: FileState) {
         });
         state.usage_due = false;
       }
-      if (r.isApiErrorMessage && !ctx.threadId) failTurn.run(maskText(content.slice(0, 500)), turnId);
+      if (r.isApiErrorMessage && !ctx.threadId) failTurn.run(maskAndCut(content, 500), turnId);
       event(ctx, turnId, eid(ctx, r.uuid), "model.message", at, raw);
       continue;
     }
@@ -213,7 +212,7 @@ export function ingestRecords(ctx: Ctx, records: any[], state: FileState) {
         .filter((b) => b.type === "tool_result")
         .forEach((b, i) => {
           event(ctx, turnId, eid(ctx, i ? `${r.uuid}:${i}` : r.uuid), "tool.response", at, {
-            content: textOf(b.content).slice(0, MAX_TOOL_OUTPUT),
+            content: toolOutput(textOf(b.content)),
             toolCallId: b.tool_use_id,
             error: b.is_error === true,
           });

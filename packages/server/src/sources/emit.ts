@@ -1,11 +1,11 @@
 import { userInfo } from "node:os";
 import { db, upsertEvent, upsertSession } from "../db.js";
-import { maskText } from "../redact-secrets.js";
+import { maskAndCut, maskText } from "../redact-secrets.js";
 
 // Small write helpers shared by adapters that produce the normalized
 // vocabulary directly (dsh, codex, gemini, roo, the ingest API).
 
-export const MAX_TOOL_OUTPUT = 64 * 1024;
+export const toolOutput = (text: string) => maskAndCut(text, 64 * 1024);
 
 const sessionExists = db.prepare(`SELECT 1 FROM sessions WHERE id = ?`);
 

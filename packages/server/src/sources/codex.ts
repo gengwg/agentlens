@@ -2,7 +2,8 @@ import { readdirSync } from "node:fs";
 import { basename, join } from "node:path";
 import { db, getCursor, setCursor, upsertEvent } from "../db.js";
 import { readNewLines } from "./claude-code.js";
-import { MAX_TOOL_OUTPUT, closeOpenTurns, closeTurn, ensureSession, openTurn, putEvent, textOf, touch, usageOf } from "./emit.js";
+import { closeOpenTurns, closeTurn, ensureSession, openTurn, putEvent, textOf, toolOutput, touch, usageOf } from "./emit.js";
+import { maskAndCut } from "../redact-secrets.js";
 import type { Source } from "./types.js";
 
 // Experimental: OpenAI Codex CLI rollouts, ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl.
@@ -30,7 +31,7 @@ export function ingestRecords(fileId: string, records: any[], state: FileState) 
         const text = textOf(p.content);
         // Codex injects environment and instruction blocks as user messages.
         if (!text || text.startsWith("<")) continue;
-        ensureSession({ id: sid, source: SOURCE, agent_name: SOURCE, created_at: at ?? new Date().toISOString(), title: text.slice(0, 80) });
+        ensureSession({ id: sid, source: SOURCE, agent_name: SOURCE, created_at: at ?? new Date().toISOString(), title: maskAndCut(text, 80) });
         closeOpenTurns(sid, at);
         state.turn_id = eid();
         openTurn(state.turn_id, sid, at);
@@ -50,7 +51,7 @@ export function ingestRecords(fileId: string, records: any[], state: FileState) 
       } else if (p.type === "function_call_output" || p.type === "custom_tool_call_output" || p.type === "local_shell_call_output") {
         const out = typeof p.output === "string" ? p.output : JSON.stringify(p.output ?? "");
         putEvent({ id: eid(), session_id: sid, turn_id: state.turn_id, type: "tool.response", created_at: at,
-          raw: { content: out.slice(0, MAX_TOOL_OUTPUT), toolCallId: p.call_id, error: /exit code: [1-9]|error/i.test(out.slice(0, 200)) && /"exit_code":\s*[1-9]|exited with|Error:/.test(out) } });
+          raw: { content: toolOutput(out), toolCallId: p.call_id, error: /exit code: [1-9]|error/i.test(out.slice(0, 200)) && /"exit_code":\s*[1-9]|exited with|Error:/.test(out) } });
       }
     } else if (r.type === "event_msg" && state.turn_id) {
       if (p.type === "token_count" && state.last_model) {

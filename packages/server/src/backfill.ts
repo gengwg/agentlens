@@ -1,10 +1,11 @@
-import { copyFileSync, existsSync } from "node:fs";
+import { closeSync, existsSync, openSync, renameSync, rmSync, statSync } from "node:fs";
 import { db } from "./db.js";
-import { maskText, redactSecrets } from "./redact-secrets.js";
+import { redactSecrets, redactText } from "./redact-secrets.js";
 
 // Masking guards writes, so anything stored before it existed is still in the
 // clear: event bodies from before v0.10.0, session titles and turn errors from
-// before v0.12.4, and investigation snapshots containing those same fields.
+// before v0.12.4, investigation snapshots containing those same fields, and
+// first prompts and titles kept in the reading cursors.
 // This walks the store once and masks what is left.
 //
 // Safe to run over everything, repeatedly: masking is idempotent. A mask
@@ -15,68 +16,89 @@ import { maskText, redactSecrets } from "./redact-secrets.js";
 //   agentlens redact-history            what would change
 //   agentlens redact-history --apply    change it, after copying the database
 
-type Change = { events: number; titles: number; errors: number; snapshots: number };
+// What to report it as, where it is, and whether it holds JSON or plain text.
+const COLUMNS = [
+  ["events", "events", "raw", redactSecrets],
+  ["titles", "sessions", "title", redactText],
+  ["errors", "turns", "error", redactText],
+  ["snapshots", "investigation_snapshots", "snapshot", redactSecrets],
+  ["cursors", "cursors", "state", redactSecrets],
+  ["reports", "reports", "title", redactText],
+  ["reports", "reports", "body", redactText],
+  ["watches", "mr_watches", "detail", redactText],
+  ["watches", "mr_watches", "web_url", redactText],
+] as const;
+type Change = Record<(typeof COLUMNS)[number][0], number>;
 
-export function scan(): Change {
-  const counts: Change = { events: 0, titles: 0, errors: 0, snapshots: 0 };
-  for (const { raw } of db.prepare(`SELECT raw FROM events`).iterate() as Iterable<{ raw: string }>)
-    if (redactSecrets(raw) !== raw) counts.events++;
-  for (const { title } of db.prepare(`SELECT title FROM sessions WHERE title IS NOT NULL`).iterate() as Iterable<{ title: string }>)
-    if (maskText(title) !== title) counts.titles++;
-  for (const { error } of db.prepare(`SELECT error FROM turns WHERE error IS NOT NULL`).iterate() as Iterable<{ error: string }>)
-    if (maskText(error) !== error) counts.errors++;
-  for (const { snapshot } of db.prepare(`SELECT snapshot FROM investigation_snapshots`).iterate() as Iterable<{ snapshot: string }>)
-    if (redactSecrets(snapshot) !== snapshot) counts.snapshots++;
+function walk(change?: (table: string, column: string, id: number, text: string) => void): Change {
+  const counts: Change = { events: 0, titles: 0, errors: 0, snapshots: 0, cursors: 0, reports: 0, watches: 0 };
+  for (const [name, table, column, mask] of COLUMNS) {
+    const rows = db.prepare(`SELECT rowid AS id, ${column} AS text FROM ${table} WHERE ${column} IS NOT NULL`);
+    // Keep only what changes: the store can be larger than memory, and SQLite
+    // cannot write while it is still reading.
+    const changed: [number, string][] = [];
+    for (const { id, text } of rows.iterate() as Iterable<{ id: number; text: string }>) {
+      const masked = mask(text);
+      if (masked === text) continue;
+      counts[name]++;
+      if (change) changed.push([id, masked]);
+    }
+    for (const [id, masked] of changed) change!(table, column, id, masked);
+  }
   return counts;
 }
 
-export function apply(): Change {
-  const counts: Change = { events: 0, titles: 0, errors: 0, snapshots: 0 };
-  // seq is left alone on purpose: a shipper has already sent these events with
-  // their content stripped, so there is nothing for the shared server to catch
-  // up on, and bumping it would resend tens of thousands of rows for nothing.
-  const setRaw = db.prepare(`UPDATE events SET raw = ? WHERE id = ?`);
-  const setTitle = db.prepare(`UPDATE sessions SET title = ? WHERE id = ?`);
-  const setError = db.prepare(`UPDATE turns SET error = ? WHERE id = ?`);
-  const setSnapshot = db.prepare(`UPDATE investigation_snapshots SET snapshot = ? WHERE id = ?`);
+export const scan = () => walk();
 
-  db.transaction(() => {
-    for (const { id, raw } of db.prepare(`SELECT id, raw FROM events`).all() as { id: string; raw: string }[]) {
-      const masked = redactSecrets(raw);
-      if (masked !== raw) (setRaw.run(masked, id), counts.events++);
-    }
-    for (const { id, title } of db.prepare(`SELECT id, title FROM sessions WHERE title IS NOT NULL`).all() as { id: string; title: string }[]) {
-      const masked = maskText(title);
-      if (masked !== title) (setTitle.run(masked, id), counts.titles++);
-    }
-    for (const { id, error } of db.prepare(`SELECT id, error FROM turns WHERE error IS NOT NULL`).all() as { id: string; error: string }[]) {
-      const masked = maskText(error);
-      if (masked !== error) (setError.run(masked, id), counts.errors++);
-    }
-    for (const { id, snapshot } of db.prepare(`SELECT id, snapshot FROM investigation_snapshots`).all() as { id: string; snapshot: string }[]) {
-      const masked = redactSecrets(snapshot);
-      if (masked !== snapshot) (setSnapshot.run(masked, id), counts.snapshots++);
-    }
-  })();
-  return counts;
+// seq is left alone on purpose: a shipper has already sent these events with
+// their content stripped, so there is nothing for the shared server to catch
+// up on, and bumping it would resend tens of thousands of rows for nothing.
+export const apply = () =>
+  db.transaction(() => walk((table, column, id, text) => db.prepare(`UPDATE ${table} SET ${column} = ? WHERE rowid = ?`).run(text, id))).immediate();
+
+const describe = (c: Change) =>
+  `${c.events} events, ${c.titles} titles, ${c.errors} turn errors, ${c.snapshots} snapshots, ${c.cursors} cursors, ${c.reports} report texts, ${c.watches} MR watches`;
+
+// The store is the only copy of this history; keep one before rewriting it. Not
+// a file copy: rows a running server wrote may still be in the -wal file. It
+// holds the secrets, so it is never readable by more people than the store, and
+// it gets its name only once it is complete.
+function backUp(path: string, backup: string) {
+  const partial = `${backup}.partial`;
+  rmSync(partial, { force: true });
+  closeSync(openSync(partial, "wx", statSync(path).mode & 0o777));
+  try {
+    db.prepare(`VACUUM INTO ?`).run(partial);
+    renameSync(partial, backup);
+  } catch (err) {
+    rmSync(partial, { force: true });
+    throw err;
+  }
 }
-
-const describe = (c: Change) => `${c.events} events, ${c.titles} titles, ${c.errors} turn errors, ${c.snapshots} snapshots`;
 
 export function backfillMain(argv: string[]) {
   const path = process.env.AGENTLENS_DB ?? "agentlens.db";
   if (!argv.includes("--apply")) {
     const found = scan();
     console.log(`${path}: ${describe(found)} hold something the masker would remove`);
-    console.log(found.events + found.titles + found.errors + found.snapshots ? "run again with --apply to mask them" : "nothing to do");
+    console.log(Object.values(found).some(Boolean) ? "run again with --apply to mask them" : "nothing to do");
     return;
   }
-  // The store is the only copy of this history; keep one before rewriting it.
   // Named to match the *.db-* ignore rule: this file is the whole store.
   const backup = `${path}-bak-before-redact`;
   if (path !== ":memory:" && existsSync(path) && !existsSync(backup)) {
-    copyFileSync(path, backup);
+    backUp(path, backup);
     console.log(`copied ${path} to ${backup}`);
   }
   console.log(`masked ${describe(apply())}`);
+  // SQLite leaves the old text in freed pages and in the log until both are rewritten.
+  const left = "the old text may still be in the database files; stop the server and run this again";
+  try {
+    db.exec(`VACUUM`);
+    const [{ busy }] = db.pragma(`wal_checkpoint(TRUNCATE)`) as { busy: number }[];
+    if (busy) throw new Error("the database is in use");
+  } catch (err) {
+    console.error(`${(err as Error).message}: ${left}`);
+    process.exitCode = 1;
+  }
 }

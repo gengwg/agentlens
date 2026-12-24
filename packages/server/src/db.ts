@@ -3,6 +3,7 @@ import { branchOf } from "./git-branch.js";
 import { codingStateFor } from "./coding-state.js";
 import type { MrWatchRecord } from "./gitlab-watch.js";
 import { maskText, redactEventRaw } from "./redact-secrets.js";
+import { repairMaskedJson } from "./repair-masked-json.js";
 import { sessionRetries, type ToolRow } from "./retries.js";
 
 export const db = new Database(process.env.AGENTLENS_DB ?? "agentlens.db");
@@ -116,6 +117,18 @@ for (const sql of [
   }
 }
 
+// Up to 0.15.0 a masked connection string took the backslash of a closing \\"
+// with it, and one row of invalid JSON fails every query that reads raw. Put
+// the backslashes back. Checked on every start, since an older version may have
+// written to the store in between.
+for (const [table, column] of [["events", "raw"], ["investigation_snapshots", "snapshot"]]) {
+  const broken = db
+    .prepare(`SELECT id, ${column} AS json FROM ${table} WHERE ${column} LIKE '%[REDACTED:connection-string]%' AND NOT json_valid(${column})`)
+    .all() as { id: string; json: string }[];
+  const fix = db.prepare(`UPDATE ${table} SET ${column} = ? WHERE id = ? AND ${column} = ?`);
+  for (const { id, json } of broken) fix.run(repairMaskedJson(json), id, json);
+}
+
 // `seq` is bumped on every event write, insert or update, so a shipper can ask
 // for what changed since it last looked. created_at cannot answer that: it
 // comes from the harness log, so it can arrive out of order, and a source that
@@ -164,7 +177,8 @@ export function getCursor<T>(source: string, key: string): T | undefined {
   return row ? JSON.parse(row.state) : undefined;
 }
 export function setCursor(source: string, key: string, state: unknown) {
-  setCursorStmt.run(source, key, JSON.stringify(state));
+  // A cursor can hold the first prompt until the session exists.
+  setCursorStmt.run(source, key, redactEventRaw(JSON.stringify(state)));
 }
 
 const saveMrWatchStmt = db.prepare(`
