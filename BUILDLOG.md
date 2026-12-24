@@ -960,3 +960,17 @@ Verification: 209 server tests and 6 web tests, server typecheck, both productio
 builds, frozen corpus regeneration, and `npm pack --dry-run` pass. Npm
 authentication is not currently available (`npm whoami` returns 401), so package
 publication remains blocked until credentials are restored.
+
+## 2026-12-24 - Prepare 0.15.1
+
+Security and correctness fixes since 0.15.0. The MCP port now refuses requests
+from web pages: in 0.15.0 a site whose name resolved to 127.0.0.1 could read
+traces through it. Masked rows stay valid JSON, and copies of a secret that
+masking missed (titles, errors, reading cursors, `redact-history` backups) are
+now covered. dsh sessions count cache reads, so their tokens and cost are no
+longer too low.
+
+Verification: 228 server tests and 6 web tests, server typecheck and both
+production builds pass. The packed package was installed next to the published
+0.15.0: a request to the MCP port with a foreign Host header gets 200 from
+0.15.0 and 403 from 0.15.1.
