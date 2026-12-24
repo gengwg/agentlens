@@ -3,7 +3,8 @@ import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { db, getCursor, setCursor } from "../db.js";
-import { MAX_TOOL_OUTPUT, closeTurn, ensureSession, openTurn, putEvent, textOf, touch } from "./emit.js";
+import { closeTurn, ensureSession, openTurn, putEvent, textOf, toolOutput, touch } from "./emit.js";
+import { maskAndCut } from "../redact-secrets.js";
 import type { Source } from "./types.js";
 
 // Antigravity CLI (agy) writes one conversation per directory under
@@ -24,7 +25,7 @@ export function ingestSteps(sessionId: string, steps: any[], state: FileState, w
     if (at) last = at;
     if (s.type === "USER_INPUT") {
       const text = textOf(s.content);
-      ensureSession({ id: sessionId, source: SOURCE, cwd: workspace, agent_name: workspace ? basename(workspace) : SOURCE, title: text.slice(0, 80), created_at: at ?? new Date().toISOString() });
+      ensureSession({ id: sessionId, source: SOURCE, cwd: workspace, agent_name: workspace ? basename(workspace) : SOURCE, title: maskAndCut(text, 80), created_at: at ?? new Date().toISOString() });
       if (state.turn_id) closeTurn(state.turn_id, "done", null);
       state.turn_id = eid(`t${s.step_index}`);
       openTurn(state.turn_id, sessionId, at!);
@@ -43,7 +44,7 @@ export function ingestSteps(sessionId: string, steps: any[], state: FileState, w
     } else if (s.type !== "CHECKPOINT" && s.type !== "CONVERSATION_HISTORY" && (s.content != null || s.status === "ERROR")) {
       // Tool execution steps (GENERIC, RUN_COMMAND, ...) carry the output.
       putEvent({ id: eid(s.step_index), session_id: sessionId, turn_id: state.turn_id, type: "tool.response", created_at: at,
-        raw: { content: textOf(s.content ?? "").slice(0, MAX_TOOL_OUTPUT), error: s.status === "ERROR" } });
+        raw: { content: toolOutput(textOf(s.content ?? "")), error: s.status === "ERROR" } });
     }
   }
   // A final text-only planner step means the model answered; otherwise the

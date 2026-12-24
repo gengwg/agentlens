@@ -3,6 +3,7 @@ import { branchOf } from "./git-branch.js";
 import { codingStateFor } from "./coding-state.js";
 import type { MrWatchRecord } from "./gitlab-watch.js";
 import { maskText, redactEventRaw } from "./redact-secrets.js";
+import { repairMaskedJson } from "./repair-masked-json.js";
 import { sessionRetries, type ToolRow } from "./retries.js";
 
 export const db = new Database(process.env.AGENTLENS_DB ?? "agentlens.db");
@@ -116,6 +117,20 @@ for (const sql of [
   }
 }
 
+// Up to 0.15.0 a masked connection string took the backslash of a closing \\"
+// with it, and one row of invalid JSON fails every query that reads raw. Put
+// the backslashes back, once per store.
+if ((db.pragma("user_version", { simple: true }) as number) < 1) {
+  db.transaction(() => {
+    const broken = `LIKE '%[REDACTED:connection-string]%' AND NOT json_valid`;
+    for (const { id, raw } of db.prepare(`SELECT id, raw FROM events WHERE raw ${broken}(raw)`).all() as { id: string; raw: string }[])
+      db.prepare(`UPDATE events SET raw = ? WHERE id = ?`).run(repairMaskedJson(raw), id);
+    for (const { id, snapshot } of db.prepare(`SELECT id, snapshot FROM investigation_snapshots WHERE snapshot ${broken}(snapshot)`).all() as { id: string; snapshot: string }[])
+      db.prepare(`UPDATE investigation_snapshots SET snapshot = ? WHERE id = ?`).run(repairMaskedJson(snapshot), id);
+    db.pragma("user_version = 1");
+  })();
+}
+
 // `seq` is bumped on every event write, insert or update, so a shipper can ask
 // for what changed since it last looked. created_at cannot answer that: it
 // comes from the harness log, so it can arrive out of order, and a source that
@@ -164,7 +179,8 @@ export function getCursor<T>(source: string, key: string): T | undefined {
   return row ? JSON.parse(row.state) : undefined;
 }
 export function setCursor(source: string, key: string, state: unknown) {
-  setCursorStmt.run(source, key, JSON.stringify(state));
+  // A cursor can hold the first prompt until the session exists.
+  setCursorStmt.run(source, key, redactEventRaw(JSON.stringify(state)));
 }
 
 const saveMrWatchStmt = db.prepare(`

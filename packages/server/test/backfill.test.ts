@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import Database from "better-sqlite3";
 import { db, ensureSnapshot, readSnapshot, seedSession } from "./fixtures.ts";
 
 const { apply, backfillMain, scan } = await import("../src/backfill.ts");
@@ -40,8 +45,8 @@ test("history written before masking is found and masked, once", () => {
 
   // Idempotent: a second pass finds nothing, which is what makes it safe to run
   // over every row rather than tracking which are old.
-  assert.deepEqual(scan(), { events: 0, titles: 0, errors: 0, snapshots: 0 });
-  assert.deepEqual(apply(), { events: 0, titles: 0, errors: 0, snapshots: 0 });
+  assert.deepEqual(scan(), { events: 0, titles: 0, errors: 0, snapshots: 0, cursors: 0 });
+  assert.deepEqual(apply(), { events: 0, titles: 0, errors: 0, snapshots: 0, cursors: 0 });
 });
 
 test("the pass leaves the shipping cursor alone", () => {
@@ -70,4 +75,31 @@ test("a snapshot-only redaction does not report nothing to do", () => {
   }
   assert.ok(logs.some((line) => line.includes("run again with --apply")), logs.join("\n"));
   assert.ok(!logs.includes("nothing to do"), logs.join("\n"));
+});
+
+test("--apply leaves no copy in the store's files and backs up everything a running server wrote", () => {
+  const dir = mkdtempSync(join(tmpdir(), "agentlens-backfill-"));
+  const path = join(dir, "store.db");
+  const env = { ...process.env, AGENTLENS_DB: path };
+  const run = (...args: string[]) => execFileSync(process.execPath, ["--import", "tsx", ...args], { env, encoding: "utf8" });
+  let server: Database.Database | undefined;
+  try {
+    run("-e", `await import("./src/db.ts")`); // creates the schema
+    server = new Database(path); // a running server keeps the write-ahead log open
+    server.pragma("wal_autocheckpoint = 0");
+    const add = server.prepare(`INSERT INTO events (id, session_id, turn_id, type, raw, seq) VALUES (?, 's', 't', 'tool.response', ?, 1)`);
+    for (let i = 0; i < 200; i++) add.run(`e${i}`, JSON.stringify({ content: `${i} ${key} ${"x".repeat(i * 20)}` }));
+    server.prepare(`INSERT INTO cursors (source, key, state) VALUES ('claude-code', 'k', ?)`).run(JSON.stringify({ first_prompt: key }));
+
+    assert.match(run("src/index.ts", "redact-history", "--apply"), /masked 200 events/);
+
+    const files = readdirSync(dir).filter((f) => !f.includes("bak"));
+    for (const f of files) assert.ok(!readFileSync(join(dir, f)).includes(key), `${f} still holds the key`);
+    const backup = new Database(join(dir, "store.db-bak-before-redact"), { readonly: true });
+    assert.equal((backup.prepare(`SELECT COUNT(*) AS n FROM events`).get() as { n: number }).n, 200);
+    backup.close();
+  } finally {
+    server?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

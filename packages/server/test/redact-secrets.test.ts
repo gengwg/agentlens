@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { db, insertEvent, seedSession, sessionTrace, upsertEvent } from "./fixtures.ts";
 
-const { redactSecrets } = await import("../src/redact-secrets.ts");
+const { redactSecrets, maskAndCut } = await import("../src/redact-secrets.ts");
 const { upsertSession, upsertTurn } = await import("../src/db.ts");
 const { renameSession } = await import("../src/sources/emit.ts");
 
@@ -165,4 +165,56 @@ test("a harness that renames a session cannot smuggle a secret past the mask", (
   const row = db.prepare(`SELECT title FROM sessions WHERE id = ?`).get("r-rename") as { title: string };
   assert.ok(!row.title.includes(fake.awsKey));
   assert.ok(row.title.includes("[REDACTED:aws-access-token]") && row.title.includes("in staging"));
+});
+
+// One example per pattern, with the character that ends it up to the caller.
+const samples: Record<string, string> = {
+  "github-pat": fake.githubPat,
+  "aws-access-token": fake.awsKey,
+  "openai-project-key": fake.openaiProject,
+  "twilio-api-key": "SK" + "0123456789abcdef".repeat(2),
+  "slack-token": "xoxb-" + "1234567890-abcdef",
+  "npm-token": "npm_" + "a1B2".repeat(9),
+  "bearer-token": "Bearer " + "abcdefghijklmnopqrstuvwxyz",
+  "connection-string": "postgres://user:" + "pw@db/app",
+};
+
+test("masking never breaks the JSON around a secret, however deeply it is quoted", () => {
+  for (const [id, secret] of Object.entries(samples)) {
+    for (const text of [`X="${secret}" npm test`, `X='${secret}'`, `a\n${secret}\nb`, `C:\\${secret}\\`, secret]) {
+      // Tool arguments are JSON inside JSON, and a quoted transcript goes deeper.
+      let raw = JSON.stringify({ content: text, sibling: "kept" });
+      for (let depth = 1; depth <= 3; depth++) {
+        const out = redactSecrets(raw);
+        let value: unknown = out;
+        for (let i = 0; i < depth; i++) value = i === 0 ? JSON.parse(value as string) : JSON.parse((value as { args: string }).args);
+        assert.equal((value as { sibling: string }).sibling, "kept", `${id} at depth ${depth}`);
+        assert.ok(!out.includes(secret), `${id} at depth ${depth} in ${JSON.stringify(text)}`);
+        raw = JSON.stringify({ args: raw });
+      }
+    }
+  }
+});
+
+test("a token is masked right after an escape, a colour code or a percent-escape", () => {
+  for (const [id, secret] of Object.entries(samples)) {
+    for (const before of ["\n", "\t", "\r\n", "\u001b[32m", "\u001b[1;31m", "token%3D"]) {
+      const raw = JSON.stringify({ content: before + secret });
+      assert.ok(redactSecrets(raw).includes(`[REDACTED:${id}]`), `${id} after ${JSON.stringify(before)}`);
+    }
+  }
+});
+
+test("connection strings are masked for every scheme and with an escaped password", () => {
+  for (const scheme of ["postgres", "postgresql", "mysql", "mongodb", "mongodb+srv", "redis", "rediss", "amqp", "amqps"]) {
+    assert.equal(redactSecrets(`${scheme}://u:` + "pw@h/db"), "[REDACTED:connection-string]", scheme);
+  }
+  const raw = JSON.stringify({ content: "postgres://u:" + "p\\w@h/db end" });
+  assert.equal(JSON.parse(redactSecrets(raw)).content, "[REDACTED:connection-string] end");
+});
+
+test("a secret cut short by a length limit is still masked", () => {
+  const key = "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij";
+  assert.equal(maskAndCut("x".repeat(60) + " " + key, 80), "x".repeat(60) + " [REDACTED:github-pa");
+  assert.equal(maskAndCut("short", 80), "short");
 });

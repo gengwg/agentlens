@@ -33,7 +33,7 @@ const PATTERNS: Pattern[] = [
   { id: "openai-svcacct-key", re: /\bsk-svcacct-[a-zA-Z0-9_-]{40,}/g },
   { id: "gcp-api-key", re: /\bAIza[A-Za-z0-9_-]{35}/g },
   { id: "private-key", re: /-----BEGIN[A-Z ]*PRIVATE KEY-----[^"]*?-----END[A-Z ]*PRIVATE KEY-----/g },
-  { id: "connection-string", re: /(?:postgres|mysql|mongodb|redis|amqp):\/\/[^ \t\n\f\r\xa0'"]+@[^ \t\n\f\r\xa0'"]+/g },
+  { id: "connection-string", re: /(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?):\/\/(?:[^\s'"\\]|\\+(?![\\"'nrt]))+?@(?:[^\s'"\\]|\\+(?![\\"'nrt]|$))+/g },
   { id: "bearer-token", re: /[Bb]earer[ \t\n\f\r\xa0]+[A-Za-z0-9_.\-~+/]{20,}={0,3}/g },
   { id: "slack-token", re: /\bxox[bporas]-[A-Za-z0-9-]{10,}/g },
   { id: "stripe-key", re: /\b[sr]k_(?:live|test)_[A-Za-z0-9]{20,}/g },
@@ -43,9 +43,15 @@ const PATTERNS: Pattern[] = [
   { id: "pypi-token", re: /\bpypi-[A-Za-z0-9_-]{50,}/g },
 ];
 
+// The text is usually JSON, where a newline before a token is the two characters
+// `\\n`: the letter touches the token and `\\b` sees no boundary. The same goes for
+// a colour code (`\\u001b[32m`) and a percent-escape (`%3D`).
+const START = String.raw`(?:\b|(?<=\\[bfnrt]|\\u[0-9a-fA-F]{4}|\[[0-9;]*m|%[0-9A-Fa-f]{2}))`;
+for (const p of PATTERNS) p.re = new RegExp(p.re.source.replace(/^\\b/, () => START), "g");
+
 // Cheap gate: nothing in the table can match without one of these fragments,
 // so most events skip 22 regexes entirely. Every tool result runs through here.
-const HINTS = /glc_|glsa_|A3T|AKIA|ASIA|ABIA|ACCA|ghp_|gho_|ghs_|github_pat_|sk-|AIza|PRIVATE KEY|:\/\/|earer|xox|k_live_|k_test_|SG\.|\bSK|npm_|pypi-/;
+const HINTS = /glc_|glsa_|A3T|AKIA|ASIA|ABIA|ACCA|ghp_|gho_|ghs_|github_pat_|sk-|AIza|PRIVATE KEY|:\/\/|earer|xox|k_live_|k_test_|SG\.|SK[a-f0-9]|npm_|pypi-/;
 
 export const redactionEnabled = () => process.env.AGENTLENS_REDACT !== "0";
 
@@ -56,15 +62,19 @@ export function redactSecrets(text: string): string {
   return out;
 }
 
-// Events are stored as JSON. Masks need no JSON escaping, and private-key
-// bodies stop at quotes so they cannot consume neighboring fields. Doing it
-// here rather than per field covers prompts, model output, tool arguments and
-// tool results in one pass.
 // For the text columns outside events.raw: session titles and turn errors.
 export function maskText<T extends string | null | undefined>(text: T): T {
   return (text && redactionEnabled() ? (redactSecrets(text) as T) : text);
 }
 
+// Mask first: a secret cut short no longer matches its pattern.
+export const maskAndCut = (text: string, max: number): string => maskText(text).slice(0, max);
+
+// Events and cursors are stored as JSON, often with more JSON inside. Masks
+// need no JSON escaping, private-key bodies stop at quotes, and connection
+// strings stop before the backslashes of an escaped quote, so no pattern
+// crosses a string. Doing it here rather than per field covers prompts, model
+// output, tool arguments and tool results in one pass.
 export function redactEventRaw(raw: string): string {
   return redactionEnabled() ? redactSecrets(raw) : raw;
 }

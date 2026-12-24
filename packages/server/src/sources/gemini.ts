@@ -1,7 +1,8 @@
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { db, getCursor, setCursor } from "../db.js";
-import { MAX_TOOL_OUTPUT, closeTurn, ensureSession, openTurn, putEvent, textOf, touch, usageOf } from "./emit.js";
+import { closeTurn, ensureSession, openTurn, putEvent, textOf, toolOutput, touch, usageOf } from "./emit.js";
+import { maskAndCut } from "../redact-secrets.js";
 import type { Source } from "./types.js";
 
 // Experimental: Gemini CLI chats under ~/.gemini/tmp/<project>/chats/.
@@ -23,7 +24,7 @@ export function ingestSession(doc: any, projectName: string) {
   const msgs: Msg[] = doc.messages ?? [];
   if (!sid || !msgs.length) return;
   const firstUser = msgs.find((m) => m.type === "user");
-  ensureSession({ id: sid, source: SOURCE, agent_name: projectName, title: firstUser ? textOf(firstUser.content).slice(0, 80) : null,
+  ensureSession({ id: sid, source: SOURCE, agent_name: projectName, title: firstUser ? maskAndCut(textOf(firstUser.content), 80) : null,
     created_at: doc.startTime ?? msgs[0].timestamp, updated_at: doc.lastUpdated ?? msgs[msgs.length - 1].timestamp });
   let turn: string | undefined;
   let lastAssistant: Msg | undefined;
@@ -55,7 +56,7 @@ export function ingestSession(doc: any, projectName: string) {
     for (const c of calls) {
       if (c.result === undefined && c.status !== "error") continue;
       putEvent({ id: `gemini:${sid}:${c.id}`, session_id: sid, turn_id: turn, type: "tool.response", created_at: c.timestamp ?? m.timestamp,
-        raw: { content: textOf(c.result).slice(0, MAX_TOOL_OUTPUT), toolCallId: c.id, error: c.status === "error" } });
+        raw: { content: toolOutput(textOf(c.result)), toolCallId: c.id, error: c.status === "error" } });
     }
   }
   // The final turn is done once the model has answered without pending calls.

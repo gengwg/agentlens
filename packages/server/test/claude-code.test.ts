@@ -3,7 +3,7 @@ import { mkdtempSync, writeFileSync, appendFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { db, sessionSummaries, sessionTrace } from "./fixtures.ts";
+import { db, sessionSummaries, sessionTrace, setCursor } from "./fixtures.ts";
 
 const { ingestRecords, readNewLines } = await import("../src/sources/claude-code.ts");
 
@@ -215,4 +215,18 @@ test("readNewLines leaves a trailing partial line for the next read", () => {
   r = readNewLines(p, r.offset);
   assert.deepEqual(r.lines, ['{"c":3}']);
   assert.equal(readNewLines(p, r.offset).lines.length, 0);
+});
+
+test("a key in the first prompt reaches neither the title nor the saved cursor", () => {
+  const key = "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij";
+  const state: any = { offset: 0 };
+  const prompt = "p".repeat(60) + " " + key;
+  ingestRecords({ sessionId: "cc-key", threadId: null } as any, [
+    { ...user("k1", 0, prompt), sessionId: "cc-key" },
+    { ...assistant("k2", 1, "msgk", { type: "text", text: "ok" }), sessionId: "cc-key" },
+  ], state);
+  setCursor("claude-code", "cc-key", { ...state, title: `use ${key}` });
+  const { title } = db.prepare(`SELECT title FROM sessions WHERE id = 'cc-key'`).get() as { title: string };
+  const saved = db.prepare(`SELECT state FROM cursors WHERE key = 'cc-key'`).get() as { state: string };
+  for (const text of [title, saved.state]) assert.ok(!text.includes("ghp_"), text);
 });

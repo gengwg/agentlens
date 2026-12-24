@@ -2,7 +2,7 @@ import type { Database } from "better-sqlite3";
 import { userInfo } from "node:os";
 import { basename } from "node:path";
 import { db, getCursor, insertEvent, setCursor, turnAt, upsertEvent, upsertSession } from "../db.js";
-import { usageOf } from "./emit.js";
+import { toolOutput, usageOf } from "./emit.js";
 import type { Source } from "./types.js";
 import { maskText } from "../redact-secrets.js";
 
@@ -13,7 +13,6 @@ import { maskText } from "../redact-secrets.js";
 
 const SOURCE = "opencode";
 const OVERLAP_MS = 5000;
-const MAX_TOOL_OUTPUT = 64 * 1024;
 const iso = (ms: number) => new Date(ms).toISOString();
 
 const insertTurn = db.prepare(
@@ -134,7 +133,7 @@ export function createOpenCode(src: Database): Source {
         type: "tool.response",
         created_at: iso(st.time?.end ?? p.time_updated),
         raw: JSON.stringify({
-          content: String(st.output ?? st.error ?? "").slice(0, MAX_TOOL_OUTPUT),
+          content: toolOutput(String(st.output ?? st.error ?? "")),
           toolCallId: p.data.callID,
           error: st.status === "error",
         }),
