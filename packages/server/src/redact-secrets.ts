@@ -50,10 +50,13 @@ const PATTERNS: Pattern[] = [
 ];
 
 // The text is usually JSON, where a newline before a token is the two characters
-// `\\n`: the letter touches the token and `\\b` sees no boundary. The same goes for
-// a colour code (`\\u001b[32m`) and a percent-escape (`%3D`).
-const START = String.raw`(?:\b|(?<=\\[bfnrt]|\\u[0-9a-fA-F]{4}|\[[0-9;]*m|%[0-9A-Fa-f]{2}))(?<!(?<!\\)(?:\\\\)*\\)`;
-for (const p of PATTERNS) p.re = new RegExp(p.re.source.replace(/^\\b/, () => START), "g");
+// `\n`: the letter touches the token and `\b` sees no boundary. The same goes for
+// a colour code (`\u001b[32m`) and a percent-escape (`%3D`).
+const START = String.raw`(?:\b|(?<=\\[bfnrt]|\\u[0-9a-fA-F]{4}|\[[0-9;]*m|%[0-9A-Fa-f]{2}))`;
+// Nor does a match start on the letter of an escape: `\npm_` is a newline and
+// `pm_`, and a mask there would leave a backslash that JSON does not allow.
+const NOT_ESCAPED = String.raw`(?<!(?<!\\)(?:\\\\)*\\)`;
+for (const p of PATTERNS) p.re = new RegExp(NOT_ESCAPED + p.re.source.replace(/^\\b/, () => START), "g");
 
 // Cheap gate: nothing in the table can match without one of these fragments,
 // so most events skip 22 regexes entirely. Every tool result runs through here.

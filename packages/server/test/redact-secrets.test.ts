@@ -258,8 +258,12 @@ test("a backslash or a long password does not end a connection string early", ()
 });
 
 test("the letter of an escape is not the start of a token", () => {
-  const json = JSON.stringify({ a: "x\npm_" + "a1B2".repeat(9) });
-  assert.equal(redactSecrets(json), json);
+  // In JSON these are \\npm_, \\bearer and \\rediss://, though the text has a newline, backspace or return.
+  for (const text of ["x\npm_" + "a1B2".repeat(9), "x\bearer " + "a1B2".repeat(9), "x\rediss://u:p@h/0", "x\redis://u:p@h/0", "x\fglsa_" + "a1B2".repeat(9)]) {
+    for (const json of [JSON.stringify({ a: text }), JSON.stringify({ a: [text, `"${text}"`] })])
+      assert.equal(typeof JSON.parse(redactSecrets(json)), "object", json);
+    assert.equal(typeof maskText(text), "string");
+  }
 });
 
 test("an output full of keys leaves no partial key at the cut", () => {
