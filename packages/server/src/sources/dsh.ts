@@ -2,7 +2,7 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
 import { db, getCursor, setCursor } from "../db.js";
-import { closeTurn, ensureSession, iso, openTurn, putEvent, renameSession, textOf, toolOutput, touch } from "./emit.js";
+import { closeTurn, ensureSession, iso, openTurn, putEvent, renameSession, textOf, toolOutput, touch, usageOf } from "./emit.js";
 import { maskAndCut } from "../redact-secrets.js";
 import type { Source } from "./types.js";
 
@@ -31,7 +31,10 @@ export function decompressFrames(buf: Buffer): string {
   return Buffer.concat(out).toString("utf8");
 }
 
-type FileState = { size: number; lines: number; turn_id?: string; cwd?: string; created_at?: string };
+// Raise it when records are read differently: every file is then read again,
+// which updates the stored events in place.
+const FORMAT = 2;
+type FileState = { format?: number; size: number; lines: number; turn_id?: string; cwd?: string; created_at?: string };
 
 export function ingestRecords(sessionId: string, records: any[], state: FileState) {
   const eid = (seq: number | string) => `dsh:${sessionId}:${seq}`;
@@ -76,7 +79,8 @@ export function ingestRecords(sessionId: string, records: any[], state: FileStat
             toolCalls: blocks.filter((b) => b.type === "tool-call").map((b) => ({
               id: b.id, function: { name: b.name, arguments: typeof b.arguments === "string" ? b.arguments : JSON.stringify(b.arguments ?? {}) },
             })),
-            usage: d.usage ? { inputTokens: d.usage.inputTokens ?? 0, outputTokens: d.usage.outputTokens ?? 0 } : undefined,
+            model: d.message?.source?.model,
+            usage: d.usage ? usageOf({ input: d.usage.inputTokens, output: d.usage.outputTokens, cacheRead: d.usage.cacheReadTokens, cacheWrite: d.usage.cacheWriteTokens }) : undefined,
           } });
         break;
       }
@@ -91,8 +95,8 @@ export function ingestRecords(sessionId: string, records: any[], state: FileStat
       case "turn/end": {
         if (!state.turn_id) break;
         const kind = d.reason?.kind;
-        const status = kind === "completed" ? "done" : kind === "interrupted" ? "cancelled" : "error";
-        closeTurn(state.turn_id, status, at, status === "error" ? (d.reason?.message ?? kind ?? null) : null);
+        const status = kind === "completed" ? "done" : kind === "interrupted" || kind === "aborted" ? "cancelled" : "error";
+        closeTurn(state.turn_id, status, at, status === "error" ? (d.reason?.error?.message ?? d.reason?.message ?? kind ?? null) : null);
         putEvent({ id: eid(r.seq), session_id: sessionId, turn_id: state.turn_id, type: "turn.done", created_at: at, raw: { state: { status } } });
         state.turn_id = undefined;
         break;
@@ -116,7 +120,8 @@ export function createDsh(home: string): Source {
         files++;
         try {
           const size = statSync(path).size;
-          const state = getCursor<FileState>(SOURCE, path) ?? { size: 0, lines: 0 };
+          const saved = getCursor<FileState>(SOURCE, path);
+          const state: FileState = saved?.format === FORMAT ? saved : { format: FORMAT, size: 0, lines: 0 };
           if (size === state.size) continue;
           if (size < state.size) Object.assign(state, { size: 0, lines: 0, turn_id: undefined });
           const lines = decompressFrames(readFileSync(path)).split("\n").filter(Boolean);

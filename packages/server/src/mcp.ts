@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
+import { hostName, isLoopback } from "./host.js";
 import { agentSummaries, db, sessionTrace } from "./db.js";
 import { fleetRetries } from "./retries.js";
 import { fleetSnapshots, investigationById, readSnapshot } from "./investigations.js";
@@ -232,6 +233,12 @@ export function startMcpServer(port = 8791, options: McpOptions = {}) {
   const server = createServer(async (req, res) => {
     if (req.method !== "POST" && req.method !== "GET" && req.method !== "DELETE") {
       res.writeHead(405).end();
+      return;
+    }
+    // DNS rebinding: a web page whose name resolves to 127.0.0.1 could read
+    // every trace here, since these tools have no other check.
+    if (!isLoopback(hostName(req.headers.host ?? "") ?? "")) {
+      res.writeHead(403, { "content-type": "application/json" }).end(JSON.stringify({ error: "bad host" }));
       return;
     }
     // Stateless mode: fresh server+transport per request, per the SDK's own
