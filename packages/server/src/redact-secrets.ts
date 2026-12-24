@@ -18,6 +18,8 @@
 
 type Pattern = { id: string; re: RegExp };
 
+// The two open-ended patterns have a length limit, so text that repeats the start
+// of one is not scanned to its end each time.
 const PATTERNS: Pattern[] = [
   { id: "grafana-cloud-token", re: /\bglc_[A-Za-z0-9_-]{20,}/g },
   { id: "grafana-service-account-token", re: /\bglsa_[A-Za-z0-9_-]{20,}/g },
@@ -32,8 +34,8 @@ const PATTERNS: Pattern[] = [
   { id: "openai-project-key", re: /\bsk-proj-[a-zA-Z0-9_-]{40,}/g },
   { id: "openai-svcacct-key", re: /\bsk-svcacct-[a-zA-Z0-9_-]{40,}/g },
   { id: "gcp-api-key", re: /\bAIza[A-Za-z0-9_-]{35}/g },
-  { id: "private-key", re: /-----BEGIN[A-Z ]*PRIVATE KEY-----[^"]*?-----END[A-Z ]*PRIVATE KEY-----/g },
-  { id: "connection-string", re: /(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?):\/\/(?:[^\s'"\\]|\\+(?![\\"'nrt]))+?@(?:[^\s'"\\]|\\+(?![\\"'nrt]|$))+/g },
+  { id: "private-key", re: /-----BEGIN[A-Z ]*PRIVATE KEY-----[^"]{0,20000}?-----END[A-Z ]*PRIVATE KEY-----/g },
+  { id: "connection-string", re: /(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?):\/\/(?:[^\s'"\\]|\\+(?![\\"'nrt])){1,2000}?@(?:[^\s'"\\]|\\+(?![\\"'nrt]|$))+/g },
   { id: "bearer-token", re: /[Bb]earer[ \t\n\f\r\xa0]+[A-Za-z0-9_.\-~+/]{20,}={0,3}/g },
   { id: "slack-token", re: /\bxox[bporas]-[A-Za-z0-9-]{10,}/g },
   { id: "stripe-key", re: /\b[sr]k_(?:live|test)_[A-Za-z0-9]{20,}/g },
@@ -67,8 +69,9 @@ export function maskText<T extends string | null | undefined>(text: T): T {
   return (text && redactionEnabled() ? (redactSecrets(text) as T) : text);
 }
 
-// Mask first: a secret cut short no longer matches its pattern.
-export const maskAndCut = (text: string, max: number): string => maskText(text).slice(0, max);
+// Mask first: a secret cut short no longer matches its pattern. The slack holds
+// any secret that starts before the cut, without scanning megabytes of output.
+export const maskAndCut = (text: string, max: number): string => maskText(text.slice(0, max + 64 * 1024)).slice(0, max);
 
 // Events and cursors are stored as JSON, often with more JSON inside. Masks
 // need no JSON escaping, private-key bodies stop at quotes, and connection

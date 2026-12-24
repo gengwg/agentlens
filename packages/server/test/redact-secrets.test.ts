@@ -218,3 +218,28 @@ test("a secret cut short by a length limit is still masked", () => {
   assert.equal(maskAndCut("x".repeat(60) + " " + key, 80), "x".repeat(60) + " [REDACTED:github-pa");
   assert.equal(maskAndCut("short", 80), "short");
 });
+
+test("text that repeats the start of a secret does not stall ingestion", () => {
+  for (const start of ["postgres://", "postgres://a:", "-----BEGIN PRIVATE KEY-----", "Bearer "]) {
+    const started = performance.now();
+    maskAndCut(start.repeat(1_000_000 / start.length), 64 * 1024);
+    redactSecrets(start.repeat(200_000 / start.length));
+    const ms = performance.now() - started;
+    assert.ok(ms < 3000, `${start} took ${Math.round(ms)} ms`);
+  }
+});
+
+test("masking JSON always leaves JSON, at any depth", () => {
+  const pieces = ["postgres://u:p@h/db", "redis://:p\\w@h/0", 'mysql://u:p"q@h/d', "-----BEGIN PRIVATE KEY-----\nab\"c\\\n-----END PRIVATE KEY-----",
+    '"', "'", "\\", "\\\"", "\n", " ", "@", "\u001b[31m", "}", "\u0000"];
+  for (const a of pieces) for (const b of pieces) for (const c of pieces) {
+    const inner = { text: a + b + c, tail: "kept" };
+    let json = JSON.stringify(inner);
+    for (let depth = 0; depth < 3; depth++) {
+      let value = JSON.parse(redactSecrets(json));
+      while (value.nested) value = JSON.parse(value.nested);
+      assert.equal(value.tail, "kept", JSON.stringify(inner.text));
+      json = JSON.stringify({ nested: json });
+    }
+  }
+});
